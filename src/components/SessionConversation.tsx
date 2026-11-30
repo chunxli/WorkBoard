@@ -1015,6 +1015,11 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     ...(fileBrowser && !wideFiles ? [{ id: "files", label: "Files" }] : []),
   ];
   const activePanel = tabs.some((tab) => tab.id === selectedPanel) ? selectedPanel : "conversation";
+  const secondaryComposerContext = useMemo(() => ({
+    ...composerContext,
+    activePanel,
+    openPanel: setSelectedPanel,
+  }), [composerContext, activePanel, setSelectedPanel]);
   const pendingMessageRunId = pendingMessage?.runId ?? null;
   const pendingPromptKey = pendingMessage
     ? `${pendingMessage.runId}:${pendingRun?.status ?? ""}:${"timestamp" in pendingMessage ? pendingMessage.timestamp ?? "" : ""}:${pendingMessage.attachments?.length ?? 0}`
@@ -1509,10 +1514,12 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
             </button>}
           </form>}
         </section>
-        {panels.map((panel) => <section key={panel.id} id={`${panelPrefix}-panel-${panel.id}`} role="tabpanel"
-          aria-labelledby={`${panelPrefix}-tab-${panel.id}`} hidden={activePanel !== panel.id} tabIndex={0} className="work-secondary-panel">
-          {panel.content}
-        </section>)}
+        <FollowUpComposerContext.Provider value={secondaryComposerContext}>
+          {panels.map((panel) => <section key={panel.id} id={`${panelPrefix}-panel-${panel.id}`} role="tabpanel"
+            aria-labelledby={`${panelPrefix}-tab-${panel.id}`} hidden={activePanel !== panel.id} tabIndex={0} className="work-secondary-panel">
+            {panel.content}
+          </section>)}
+        </FollowUpComposerContext.Provider>
         {!fileBrowser && !lane && <ConversationPinsPanel />}
       </WorkWorkspace>
     </div>

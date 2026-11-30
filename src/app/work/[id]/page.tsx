@@ -41,6 +41,7 @@ import { readInitialWorkAttachmentMetadata } from "@/lib/work-attachments";
 import { MessageAttachments } from "@/components/WorkMessageAttachments";
 import CaseIqWorkPanel from "@/components/CaseIqWorkPanel";
 import CaseIqMcpConfiguration from "@/components/CaseIqMcpConfiguration";
+import WorkCapabilitiesPanel from "@/components/WorkCapabilitiesPanel";
 import { isCaseIqRuntime, runtimeProviderLabel, webFollowUpBlockedReason } from "@/lib/runtime-provider";
 import { pairedLaneInfo, pairedOutputFolder, pairedSessionId, pairedWorkLanes, type PairedWorkLane } from "@/lib/work-session-pair";
 import { assertPairedRunArtifactLocation, pairedWorkspacePath } from "@/lib/work-pair-directories";
@@ -369,6 +370,8 @@ export default async function WorkDetailPage({
               : []}
         />}
         panels={[
+        { id: "skills", label: "Skills", content: <WorkCapabilitiesPanel key={`skills:${work.id}`} workId={work.id} kind="skills" panelId="skills" /> },
+        { id: "available-mcp", label: "MCP", content: <WorkCapabilitiesPanel key={`available-mcp:${work.id}`} workId={work.id} kind="mcp" panelId="available-mcp" /> },
         { id: "settings", label: "Execution settings", content: <WorkExecutionSettings
         embedded
         key={`settings:${work.id}`}

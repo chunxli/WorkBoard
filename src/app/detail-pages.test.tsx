@@ -317,6 +317,16 @@ describe("compact Work details", () => {
     expect(markup).not.toContain('aria-label="Work MCP configuration"');
   });
 
+  it("exposes available Skills and MCP tabs in the left sidebar panel on every Work", async () => {
+    const markup = await renderWork();
+    const skillsPanel = workPanel(markup, "Skills");
+    const mcpPanel = workPanel(markup, "MCP");
+    expect(skillsPanel.match(/<section[^>]*>/)?.[0]).toContain('hidden=""');
+    expect(skillsPanel).toContain('aria-label="Available Skills"');
+    expect(mcpPanel.match(/<section[^>]*>/)?.[0]).toContain('hidden=""');
+    expect(mcpPanel).toContain('aria-label="Available MCP servers"');
+  });
+
   it("moves secondary context into hidden sidebar panels while keeping conversation actions available", async () => {
     const markup = await renderWork();
     const details = disclosure(markup, "Work details");
