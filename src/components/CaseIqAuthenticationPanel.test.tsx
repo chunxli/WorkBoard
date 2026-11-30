@@ -219,6 +219,34 @@ describe("visible manual SupportIQ sign-in", () => {
     });
     expect(calloutMarkup).toContain("CredWriteW error 8");
     expect(calloutMarkup).toContain("Clean 252 stale credentials");
+
+    const autoCompactedMarkup = render({
+      available: true,
+      blockedReason: null,
+      authenticationVerified: false,
+      operation: null,
+      credentialManager: {
+        supported: true,
+        quotaExceeded: false,
+        writeFailureDetected: false,
+        lastWriteFailureAt: null,
+        totalCount: 96,
+        totalBytes: 102_400,
+        staleCopilotCount: 0,
+        staleCopilotBytes: 0,
+        staleMaxAgeDays: 7,
+        reclaimableCopilotCount: 12,
+        reclaimableCopilotBytes: 18_432,
+        autoManaged: true,
+        lastAutoCleanup: {
+          deletedCount: 118,
+          freedBytes: 137_743,
+          cleanedAt: "2026-11-30T06:45:00.000Z",
+        },
+      },
+    });
+    expect(autoCompactedMarkup).not.toContain("Credential Manager full");
+    expect(autoCompactedMarkup).toContain("Auto-managed Windows Credential Manager space: freed 118 older Copilot MCP credentials");
   });
 
   it("exposes an enabled Stop Run & sign in to SupportIQ action when active CaseIQ Runs block pending sign-in", () => {

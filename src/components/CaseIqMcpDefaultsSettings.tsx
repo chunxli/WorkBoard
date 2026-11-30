@@ -147,23 +147,36 @@ export default function CaseIqMcpDefaultsSettings() {
       }`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="font-semibold text-neutral-200">
-              Windows Credential Manager: {credentialManager.totalCount} entries ({formatCredentialKilobytes(credentialManager.totalBytes)})
+            <p className="flex flex-wrap items-center gap-2 font-semibold text-neutral-200">
+              <span>
+                Windows Credential Manager: {credentialManager.totalCount} entries ({formatCredentialKilobytes(credentialManager.totalBytes)})
+              </span>
+              {credentialManager.autoManaged && (
+                <span className="rounded-full border border-emerald-800/70 bg-emerald-950/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                  Auto-managed
+                </span>
+              )}
             </p>
             <p className="mt-0.5 text-neutral-400">
-              {credentialManager.staleCopilotCount > 0
-                ? `${credentialManager.staleCopilotCount} stale Copilot MCP entries older than ${credentialManager.staleMaxAgeDays} days (${formatCredentialKilobytes(credentialManager.staleCopilotBytes)}) can be safely cleaned without touching GitHub, CLI sign-in, or recent tokens.`
-                : `No stale Copilot MCP entries older than ${credentialManager.staleMaxAgeDays} days.`}
+              Work Board automatically trims older Copilot MCP cache entries (keeping active/recent groups, GitHub, and CLI sign-in untouched) whenever usage reaches 165 entries or 220 KB.{" "}
+              {(credentialManager.reclaimableCopilotCount ?? credentialManager.staleCopilotCount) > 0
+                ? `${credentialManager.reclaimableCopilotCount ?? credentialManager.staleCopilotCount} older Copilot MCP entries (${formatCredentialKilobytes(credentialManager.reclaimableCopilotBytes ?? credentialManager.staleCopilotBytes)}) can also be compacted now.`
+                : "No excess Copilot MCP cache entries right now."}
             </p>
           </div>
-          {credentialManager.staleCopilotCount > 0 && (
+          {(credentialManager.reclaimableCopilotCount ?? credentialManager.staleCopilotCount) > 0 && (
             <button type="button" className="ui-subtle-button" disabled={loading || saving || cleaning || !available}
               onClick={() => { void cleanCredentials(); }}>
               <Trash2 size={13} aria-hidden="true" />
-              {cleaning ? "Cleaning..." : `Clean ${credentialManager.staleCopilotCount} stale MCP credentials`}
+              {cleaning ? "Cleaning..." : `Clean ${credentialManager.reclaimableCopilotCount ?? credentialManager.staleCopilotCount} stale MCP credentials`}
             </button>
           )}
         </div>
+        {credentialManager.lastAutoCleanup && credentialManager.lastAutoCleanup.deletedCount > 0 && !credentialCleanup && (
+          <p role="status" className="mt-2 text-emerald-400">
+            Last auto-compaction freed {credentialManager.lastAutoCleanup.deletedCount} Copilot MCP entries ({formatCredentialKilobytes(credentialManager.lastAutoCleanup.freedBytes)}).
+          </p>
+        )}
         {credentialCleanup && (
           <p role="status" className="mt-2 text-emerald-400">
             Cleaned {credentialCleanup.deletedCount} stale Copilot MCP entries ({formatCredentialKilobytes(credentialCleanup.freedBytes)} freed).

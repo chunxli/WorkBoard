@@ -124,6 +124,14 @@ export const caseIqAuthenticationOperationSchema = z.object({
   automatic: z.boolean().optional(),
 }).strict();
 
+export const caseIqCredentialManagerAutoCleanupSchema = z.object({
+  deletedCount: z.number().int().nonnegative(),
+  freedBytes: z.number().int().nonnegative(),
+  cleanedAt: z.iso.datetime(),
+}).strict();
+
+export type CaseIqCredentialManagerAutoCleanup = z.infer<typeof caseIqCredentialManagerAutoCleanupSchema>;
+
 export const caseIqCredentialManagerStatusSchema = z.object({
   supported: z.boolean(),
   quotaExceeded: z.boolean(),
@@ -134,6 +142,10 @@ export const caseIqCredentialManagerStatusSchema = z.object({
   staleCopilotCount: z.number().int().nonnegative(),
   staleCopilotBytes: z.number().int().nonnegative(),
   staleMaxAgeDays: z.number().int().positive(),
+  reclaimableCopilotCount: z.number().int().nonnegative().optional(),
+  reclaimableCopilotBytes: z.number().int().nonnegative().optional(),
+  autoManaged: z.boolean().optional(),
+  lastAutoCleanup: caseIqCredentialManagerAutoCleanupSchema.nullable().optional(),
 }).strict();
 
 export type CaseIqCredentialManagerStatus = z.infer<typeof caseIqCredentialManagerStatusSchema>;

@@ -10,6 +10,7 @@ import {
   resolveSupportIqCliBridgeArgs,
 } from "@/lib/copilot-entra";
 import { stopCopilotProcess } from "@/lib/copilot-process";
+import { ensureWindowsCredentialManagerHeadroom } from "@/lib/windows-credential-manager";
 import { workspaceInstructionEnvironment, type PairedCopilotWorkspace } from "@/lib/work-pair-directories";
 import {
   readCopilotSessionInsights,
@@ -293,6 +294,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
   usage: CopilotTokenUsage | null;
 }> {
   await mkdir(RUN_LOG_DIR, { recursive: true });
+  await ensureWindowsCredentialManagerHeadroom();
   const logPath = getRunLogPath(opts.runId);
   if (opts.stdoutLogPath) await mkdir(path.dirname(opts.stdoutLogPath), { recursive: true });
   if (opts.stderrLogPath) await mkdir(path.dirname(opts.stderrLogPath), { recursive: true });

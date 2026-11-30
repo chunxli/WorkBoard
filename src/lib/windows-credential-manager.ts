@@ -3,25 +3,224 @@ import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { CaseIqCredentialManagerCleanup, CaseIqCredentialManagerStatus } from "@/lib/caseiq-options";
+import type {
+  CaseIqCredentialManagerAutoCleanup,
+  CaseIqCredentialManagerCleanup,
+  CaseIqCredentialManagerStatus,
+} from "@/lib/caseiq-options";
 
 const executeFile = promisify(execFile);
 
 export const CREDENTIAL_STALE_MAX_AGE_DAYS = 7;
 export const CREDENTIAL_QUOTA_WARNING_BYTES = 300_000;
 export const CREDENTIAL_QUOTA_WARNING_COUNT = 200;
-const CREDENTIAL_CACHE_TTL_MS = 15_000;
+export const CREDENTIAL_AUTO_TRIM_BYTES = 220_000;
+export const CREDENTIAL_AUTO_TRIM_COUNT = 165;
+export const CREDENTIAL_TARGET_LOW_BYTES = 125_000;
+export const CREDENTIAL_TARGET_LOW_COUNT = 100;
+export const CREDENTIAL_PROTECTED_RECENT_GROUPS = 14;
+export const CREDENTIAL_PROTECTED_RECENT_MINUTES = 10;
+export const CREDENTIAL_MAINTENANCE_INTERVAL_MS = 3 * 60_000;
+const CREDENTIAL_CACHE_TTL_MS = 20_000;
 const MAX_SESSION_LOG_TAIL_BYTES = 256 * 1024;
 const MAX_SCANNED_LOG_FILES = 6;
 
-const COPILOT_CREDENTIAL_CHUNK_PATTERN = /^copilot-keychain-chunk\.[a-f0-9]+\.[a-f0-9]+\.\d+$/;
-const COPILOT_MCP_OAUTH_PATTERN = /^[a-f0-9]{64}\.copilot-mcp-oauth$/;
+const COPILOT_CREDENTIAL_CHUNK_MATCH = /^copilot-keychain-chunk\.([a-f0-9]+)\.([a-f0-9]+)\.\d+$/;
+const COPILOT_MCP_OAUTH_MATCH = /^([a-f0-9]{64})\.copilot-mcp-oauth$/;
+
+export function extractCopilotMcpGroupKey(targetName: string, credType: number): string | null {
+  if (credType !== 1 || !targetName) return null;
+  const chunk = COPILOT_CREDENTIAL_CHUNK_MATCH.exec(targetName);
+  if (chunk) return `chunk:${chunk[1]}.${chunk[2]}`;
+  const oauth = COPILOT_MCP_OAUTH_MATCH.exec(targetName);
+  if (oauth) return `oauth:${oauth[1]}`;
+  return null;
+}
 
 export function isStaleEligibleCopilotMcpTarget(targetName: string, credType: number): boolean {
-  return credType === 1 && (
-    COPILOT_CREDENTIAL_CHUNK_PATTERN.test(targetName) ||
-    COPILOT_MCP_OAUTH_PATTERN.test(targetName)
+  return extractCopilotMcpGroupKey(targetName, credType) !== null;
+}
+
+export interface CredentialMetadataEntry {
+  targetName: string;
+  credType: number;
+  sizeBytes: number;
+  lastWrittenMs: number;
+}
+
+export interface CredentialCompactionPlan {
+  deleteTargets: string[];
+  deletedCount: number;
+  freedBytes: number;
+  remainingCount: number;
+  remainingBytes: number;
+  staleCopilotCount: number;
+  staleCopilotBytes: number;
+  reclaimableCopilotCount: number;
+  reclaimableCopilotBytes: number;
+}
+
+export function planCopilotCredentialCompaction(
+  entries: readonly CredentialMetadataEntry[],
+  options: {
+    mode: "inspect" | "auto" | "manual";
+    nowMs?: number;
+    maxAgeDays?: number;
+    forceWatermarkTrim?: boolean;
+    protectedGroups?: number;
+    protectedRecentMinutes?: number;
+  },
+): CredentialCompactionPlan {
+  const nowMs = options.nowMs ?? Date.now();
+  const maxAgeDays = options.maxAgeDays ?? CREDENTIAL_STALE_MAX_AGE_DAYS;
+  const protectedGroups = options.protectedGroups ?? CREDENTIAL_PROTECTED_RECENT_GROUPS;
+  const protectedRecentMinutes = options.protectedRecentMinutes ?? CREDENTIAL_PROTECTED_RECENT_MINUTES;
+  const staleCutoffMs = nowMs - maxAgeDays * 86_400_000;
+  const recentGraceCutoffMs = nowMs - protectedRecentMinutes * 60_000;
+
+  interface GroupBucket {
+    key: string;
+    newestMs: number;
+    totalBytes: number;
+    items: CredentialMetadataEntry[];
+  }
+
+  let initialCount = 0;
+  let initialBytes = 0;
+  const groups = new Map<string, GroupBucket>();
+
+  for (const entry of entries) {
+    initialCount += 1;
+    initialBytes += entry.sizeBytes;
+    const key = extractCopilotMcpGroupKey(entry.targetName, entry.credType);
+    if (!key) continue;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.items.push(entry);
+      existing.totalBytes += entry.sizeBytes;
+      if (entry.lastWrittenMs > existing.newestMs) existing.newestMs = entry.lastWrittenMs;
+    } else {
+      groups.set(key, {
+        key,
+        newestMs: entry.lastWrittenMs,
+        totalBytes: entry.sizeBytes,
+        items: [entry],
+      });
+    }
+  }
+
+  const newestFirst = [...groups.values()].sort(
+    (left, right) => right.newestMs - left.newestMs || left.key.localeCompare(right.key),
   );
+
+  const selectedGroups = new Set<string>();
+  let projectedCount = initialCount;
+  let projectedBytes = initialBytes;
+
+  const isProtectedActive = (group: GroupBucket, rankFromNewest: number) =>
+    rankFromNewest < protectedGroups && group.newestMs >= staleCutoffMs;
+
+  if (options.mode === "manual") {
+    for (let index = newestFirst.length - 1; index >= 0; index--) {
+      const group = newestFirst[index];
+      if (isProtectedActive(group, index)) continue;
+      selectedGroups.add(group.key);
+      projectedCount -= group.items.length;
+      projectedBytes -= group.totalBytes;
+    }
+  } else if (options.mode === "auto") {
+    for (let index = newestFirst.length - 1; index >= 0; index--) {
+      const group = newestFirst[index];
+      if (group.newestMs < staleCutoffMs) {
+        selectedGroups.add(group.key);
+        projectedCount -= group.items.length;
+        projectedBytes -= group.totalBytes;
+      }
+    }
+
+    const needsWatermarkTrim =
+      Boolean(options.forceWatermarkTrim) ||
+      initialCount >= CREDENTIAL_AUTO_TRIM_COUNT ||
+      initialBytes >= CREDENTIAL_AUTO_TRIM_BYTES;
+
+    if (needsWatermarkTrim) {
+      for (let index = newestFirst.length - 1; index >= 0; index--) {
+        if (
+          projectedCount <= CREDENTIAL_TARGET_LOW_COUNT &&
+          projectedBytes <= CREDENTIAL_TARGET_LOW_BYTES
+        ) {
+          break;
+        }
+        const group = newestFirst[index];
+        if (selectedGroups.has(group.key) || isProtectedActive(group, index)) continue;
+        if (group.newestMs >= recentGraceCutoffMs) continue;
+        selectedGroups.add(group.key);
+        projectedCount -= group.items.length;
+        projectedBytes -= group.totalBytes;
+      }
+
+      if (
+        projectedCount >= CREDENTIAL_QUOTA_WARNING_COUNT ||
+        projectedBytes >= CREDENTIAL_QUOTA_WARNING_BYTES
+      ) {
+        for (let index = newestFirst.length - 1; index >= 0; index--) {
+          if (
+            projectedCount <= CREDENTIAL_TARGET_LOW_COUNT &&
+            projectedBytes <= CREDENTIAL_TARGET_LOW_BYTES
+          ) {
+            break;
+          }
+          const group = newestFirst[index];
+          if (selectedGroups.has(group.key) || isProtectedActive(group, index)) continue;
+          selectedGroups.add(group.key);
+          projectedCount -= group.items.length;
+          projectedBytes -= group.totalBytes;
+        }
+      }
+    }
+  }
+
+  const deleteTargets: string[] = [];
+  let deletedCount = 0;
+  let freedBytes = 0;
+  let staleCopilotCount = 0;
+  let staleCopilotBytes = 0;
+  let reclaimableCopilotCount = 0;
+  let reclaimableCopilotBytes = 0;
+
+  const remainingGroups = newestFirst.filter((group) => !selectedGroups.has(group.key));
+  for (const group of newestFirst) {
+    if (!selectedGroups.has(group.key)) continue;
+    for (const item of group.items) {
+      deleteTargets.push(item.targetName);
+      deletedCount += 1;
+      freedBytes += item.sizeBytes;
+    }
+  }
+
+  for (let index = 0; index < remainingGroups.length; index++) {
+    const group = remainingGroups[index];
+    if (group.newestMs < staleCutoffMs) {
+      staleCopilotCount += group.items.length;
+      staleCopilotBytes += group.totalBytes;
+    }
+    if (!(index < protectedGroups && group.newestMs >= staleCutoffMs)) {
+      reclaimableCopilotCount += group.items.length;
+      reclaimableCopilotBytes += group.totalBytes;
+    }
+  }
+
+  return {
+    deleteTargets,
+    deletedCount,
+    freedBytes,
+    remainingCount: projectedCount,
+    remainingBytes: projectedBytes,
+    staleCopilotCount,
+    staleCopilotBytes,
+    reclaimableCopilotCount,
+    reclaimableCopilotBytes,
+  };
 }
 
 const CRED_WRITE_QUOTA_LINE = /Windows credential operation failed[\s\S]*?"operation"\s*:\s*"CredWriteW"[\s\S]*?"native_error_code"\s*:\s*8\b/;
@@ -90,7 +289,11 @@ function windowsPowerShellExecutable(): string {
   return path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 }
 
-function buildCleanOrInspectPowerShell(clean: boolean, maxAgeDays: number): string {
+function buildManageStorePowerShell(
+  mode: "inspect" | "auto" | "manual",
+  maxAgeDays: number,
+  forceWatermarkTrim: boolean,
+): string {
   return `
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -116,6 +319,20 @@ public class WorkBoardCredStore {
         public string UserName;
     }
 
+    public class EntryItem {
+        public string Target;
+        public uint Type;
+        public uint Size;
+        public DateTime WrittenUtc;
+    }
+
+    public class GroupBucket {
+        public string Key;
+        public DateTime NewestUtc;
+        public long TotalBytes;
+        public List<EntryItem> Items = new List<EntryItem>();
+    }
+
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool CredEnumerate(string filter, int flag, out int count, out IntPtr pCredentials);
 
@@ -125,74 +342,197 @@ public class WorkBoardCredStore {
     [DllImport("advapi32.dll", SetLastError = true)]
     public static extern void CredFree(IntPtr buffer);
 
-    private static readonly Regex ChunkPattern = new Regex(@"^copilot-keychain-chunk\\.[a-f0-9]+\\.[a-f0-9]+\\.\\d+$", RegexOptions.Compiled);
-    private static readonly Regex OAuthPattern = new Regex(@"^[a-f0-9]{64}\\.copilot-mcp-oauth$", RegexOptions.Compiled);
+    private static readonly Regex ChunkPattern = new Regex(@"^copilot-keychain-chunk\\.([a-f0-9]+)\\.([a-f0-9]+)\\.\\d+$", RegexOptions.Compiled);
+    private static readonly Regex OAuthPattern = new Regex(@"^([a-f0-9]{64})\\.copilot-mcp-oauth$", RegexOptions.Compiled);
 
-    public static bool IsEligible(string target, uint type) {
-        return type == 1 && !string.IsNullOrEmpty(target) && (ChunkPattern.IsMatch(target) || OAuthPattern.IsMatch(target));
+    public static string GetGroupKey(string target, uint type) {
+        if (type != 1 || string.IsNullOrEmpty(target)) return null;
+        Match cm = ChunkPattern.Match(target);
+        if (cm.Success) return "chunk:" + cm.Groups[1].Value + "." + cm.Groups[2].Value;
+        Match om = OAuthPattern.Match(target);
+        if (om.Success) return "oauth:" + om.Groups[1].Value;
+        return null;
     }
 
-    public static long[] InspectAndMaybeClean(bool clean, int maxAgeDays) {
-        var deletedInfo = new long[] { 0, 0 };
-        if (clean) {
-            int preCount;
-            IntPtr preCreds;
-            if (CredEnumerate(null, 0, out preCount, out preCreds)) {
-                var targets = new List<Tuple<string, uint, uint>>();
-                DateTime cutoff = DateTime.UtcNow.AddDays(-maxAgeDays);
-                try {
-                    for (int i = 0; i < preCount; i++) {
-                        IntPtr ptr = Marshal.ReadIntPtr(preCreds, i * IntPtr.Size);
-                        CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(ptr);
-                        if (!IsEligible(cred.TargetName, cred.Type)) continue;
-                        long ft = (((long)cred.LastWritten.dwHighDateTime) << 32) | ((uint)cred.LastWritten.dwLowDateTime);
-                        if (DateTime.FromFileTimeUtc(ft) < cutoff) {
-                            targets.Add(Tuple.Create(cred.TargetName, cred.Type, cred.CredentialBlobSize));
-                        }
-                    }
-                } finally {
-                    CredFree(preCreds);
-                }
-                foreach (var item in targets) {
-                    if (CredDelete(item.Item1, item.Item2, 0)) {
-                        deletedInfo[0]++;
-                        deletedInfo[1] += item.Item3;
-                    }
-                }
-            }
-        }
-
+    private static List<EntryItem> ReadAll() {
+        var list = new List<EntryItem>();
         int count;
         IntPtr pCreds;
         if (!CredEnumerate(null, 0, out count, out pCreds)) {
             int err = Marshal.GetLastWin32Error();
-            if (err == 1168) return new long[] { 0, 0, 0, 0, deletedInfo[0], deletedInfo[1] };
+            if (err == 1168) return list;
             throw new InvalidOperationException("CredEnumerate failed with Win32 error " + err);
         }
-        long totalBytes = 0;
-        long staleCount = 0;
-        long staleBytes = 0;
-        DateTime postCutoff = DateTime.UtcNow.AddDays(-maxAgeDays);
         try {
             for (int i = 0; i < count; i++) {
                 IntPtr ptr = Marshal.ReadIntPtr(pCreds, i * IntPtr.Size);
                 CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(ptr);
-                totalBytes += cred.CredentialBlobSize;
-                if (!IsEligible(cred.TargetName, cred.Type)) continue;
                 long ft = (((long)cred.LastWritten.dwHighDateTime) << 32) | ((uint)cred.LastWritten.dwLowDateTime);
-                if (DateTime.FromFileTimeUtc(ft) < postCutoff) {
-                    staleCount++;
-                    staleBytes += cred.CredentialBlobSize;
-                }
+                list.Add(new EntryItem {
+                    Target = cred.TargetName ?? "",
+                    Type = cred.Type,
+                    Size = cred.CredentialBlobSize,
+                    WrittenUtc = DateTime.FromFileTimeUtc(ft)
+                });
             }
         } finally {
             CredFree(pCreds);
         }
-        return new long[] { count, totalBytes, staleCount, staleBytes, deletedInfo[0], deletedInfo[1] };
+        return list;
+    }
+
+    public static long[] Manage(string mode, int maxAgeDays, bool forceTrim) {
+        int protectedGroups = ${CREDENTIAL_PROTECTED_RECENT_GROUPS};
+        int autoTrimCount = ${CREDENTIAL_AUTO_TRIM_COUNT};
+        long autoTrimBytes = ${CREDENTIAL_AUTO_TRIM_BYTES};
+        int lowCount = ${CREDENTIAL_TARGET_LOW_COUNT};
+        long lowBytes = ${CREDENTIAL_TARGET_LOW_BYTES};
+        int warnCount = ${CREDENTIAL_QUOTA_WARNING_COUNT};
+        long warnBytes = ${CREDENTIAL_QUOTA_WARNING_BYTES};
+
+        DateTime nowUtc = DateTime.UtcNow;
+        DateTime staleCutoff = nowUtc.AddDays(-maxAgeDays);
+        DateTime graceCutoff = nowUtc.AddMinutes(-${CREDENTIAL_PROTECTED_RECENT_MINUTES});
+
+        long deletedCount = 0;
+        long freedBytes = 0;
+
+        if (mode == "auto" || mode == "manual") {
+            List<EntryItem> preEntries = ReadAll();
+            long preCount = preEntries.Count;
+            long preBytes = 0;
+            var groupMap = new Dictionary<string, GroupBucket>(StringComparer.Ordinal);
+            foreach (var e in preEntries) {
+                preBytes += e.Size;
+                string gKey = GetGroupKey(e.Target, e.Type);
+                if (gKey == null) continue;
+                GroupBucket g;
+                if (!groupMap.TryGetValue(gKey, out g)) {
+                    g = new GroupBucket { Key = gKey, NewestUtc = e.WrittenUtc, TotalBytes = 0 };
+                    groupMap[gKey] = g;
+                }
+                g.Items.Add(e);
+                g.TotalBytes += e.Size;
+                if (e.WrittenUtc > g.NewestUtc) g.NewestUtc = e.WrittenUtc;
+            }
+
+            var newestFirst = new List<GroupBucket>(groupMap.Values);
+            newestFirst.Sort((a, b) => {
+                int cmp = b.NewestUtc.CompareTo(a.NewestUtc);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.Key, b.Key);
+            });
+
+            var toDelete = new HashSet<string>(StringComparer.Ordinal);
+            long projCount = preCount;
+            long projBytes = preBytes;
+
+            if (mode == "manual") {
+                for (int i = newestFirst.Count - 1; i >= 0; i--) {
+                    var g = newestFirst[i];
+                    if (i < protectedGroups && g.NewestUtc >= staleCutoff) continue;
+                    toDelete.Add(g.Key);
+                    projCount -= g.Items.Count;
+                    projBytes -= g.TotalBytes;
+                }
+            } else {
+                for (int i = newestFirst.Count - 1; i >= 0; i--) {
+                    var g = newestFirst[i];
+                    if (g.NewestUtc < staleCutoff) {
+                        toDelete.Add(g.Key);
+                        projCount -= g.Items.Count;
+                        projBytes -= g.TotalBytes;
+                    }
+                }
+                if (forceTrim || preCount >= autoTrimCount || preBytes >= autoTrimBytes) {
+                    for (int i = newestFirst.Count - 1; i >= 0; i--) {
+                        if (projCount <= lowCount && projBytes <= lowBytes) break;
+                        var g = newestFirst[i];
+                        if (toDelete.Contains(g.Key)) continue;
+                        if (i < protectedGroups && g.NewestUtc >= staleCutoff) continue;
+                        if (g.NewestUtc >= graceCutoff) continue;
+                        toDelete.Add(g.Key);
+                        projCount -= g.Items.Count;
+                        projBytes -= g.TotalBytes;
+                    }
+                    if (projCount >= warnCount || projBytes >= warnBytes) {
+                        for (int i = newestFirst.Count - 1; i >= 0; i--) {
+                            if (projCount <= lowCount && projBytes <= lowBytes) break;
+                            var g = newestFirst[i];
+                            if (toDelete.Contains(g.Key)) continue;
+                            if (i < protectedGroups && g.NewestUtc >= staleCutoff) continue;
+                            toDelete.Add(g.Key);
+                            projCount -= g.Items.Count;
+                            projBytes -= g.TotalBytes;
+                        }
+                    }
+                }
+            }
+
+            foreach (var g in newestFirst) {
+                if (!toDelete.Contains(g.Key)) continue;
+                foreach (var item in g.Items) {
+                    if (CredDelete(item.Target, item.Type, 0)) {
+                        deletedCount++;
+                        freedBytes += item.Size;
+                    }
+                }
+            }
+        }
+
+        List<EntryItem> postEntries = ReadAll();
+        long totalBytes = 0;
+        var postGroupMap = new Dictionary<string, GroupBucket>(StringComparer.Ordinal);
+        foreach (var e in postEntries) {
+            totalBytes += e.Size;
+            string gKey = GetGroupKey(e.Target, e.Type);
+            if (gKey == null) continue;
+            GroupBucket g;
+            if (!postGroupMap.TryGetValue(gKey, out g)) {
+                g = new GroupBucket { Key = gKey, NewestUtc = e.WrittenUtc, TotalBytes = 0 };
+                postGroupMap[gKey] = g;
+            }
+            g.Items.Add(e);
+            g.TotalBytes += e.Size;
+            if (e.WrittenUtc > g.NewestUtc) g.NewestUtc = e.WrittenUtc;
+        }
+
+        var postGroups = new List<GroupBucket>(postGroupMap.Values);
+        postGroups.Sort((a, b) => {
+            int cmp = b.NewestUtc.CompareTo(a.NewestUtc);
+            return cmp != 0 ? cmp : string.CompareOrdinal(a.Key, b.Key);
+        });
+
+        DateTime postStaleCutoff = DateTime.UtcNow.AddDays(-maxAgeDays);
+        long staleCount = 0;
+        long staleBytes = 0;
+        long reclaimableCount = 0;
+        long reclaimableBytes = 0;
+        for (int i = 0; i < postGroups.Count; i++) {
+            var g = postGroups[i];
+            if (g.NewestUtc < postStaleCutoff) {
+                staleCount += g.Items.Count;
+                staleBytes += g.TotalBytes;
+            }
+            if (!(i < protectedGroups && g.NewestUtc >= postStaleCutoff)) {
+                reclaimableCount += g.Items.Count;
+                reclaimableBytes += g.TotalBytes;
+            }
+        }
+
+        return new long[] {
+            postEntries.Count,
+            totalBytes,
+            staleCount,
+            staleBytes,
+            deletedCount,
+            freedBytes,
+            reclaimableCount,
+            reclaimableBytes
+        };
     }
 }
 '@
-$r = [WorkBoardCredStore]::InspectAndMaybeClean($${clean ? "true" : "false"}, ${maxAgeDays})
+$r = [WorkBoardCredStore]::Manage('${mode}', ${maxAgeDays}, $${forceWatermarkTrim ? "true" : "false"})
 @{
     totalCount = $r[0]
     totalBytes = $r[1]
@@ -200,6 +540,8 @@ $r = [WorkBoardCredStore]::InspectAndMaybeClean($${clean ? "true" : "false"}, ${
     staleCopilotBytes = $r[3]
     deletedCount = $r[4]
     freedBytes = $r[5]
+    reclaimableCopilotCount = $r[6]
+    reclaimableCopilotBytes = $r[7]
 } | ConvertTo-Json -Compress
 `.trim();
 }
@@ -211,51 +553,132 @@ const rawMetricsSchema = z.object({
   staleCopilotBytes: z.number().int().nonnegative(),
   deletedCount: z.number().int().nonnegative(),
   freedBytes: z.number().int().nonnegative(),
+  reclaimableCopilotCount: z.number().int().nonnegative().optional(),
+  reclaimableCopilotBytes: z.number().int().nonnegative().optional(),
 }).strict();
 
 export type RawCredentialMetrics = z.infer<typeof rawMetricsSchema>;
 
-let cachedMetrics: { expiresAt: number; value: RawCredentialMetrics } | null = null;
-let inflightInspect: Promise<RawCredentialMetrics> | null = null;
+const globalCredState = globalThis as typeof globalThis & {
+  workboardCredCachedMetrics?: { expiresAt: number; value: RawCredentialMetrics } | null;
+  workboardCredInflightOp?: Promise<RawCredentialMetrics> | null;
+  workboardCredLastAutoCleanup?: CaseIqCredentialManagerAutoCleanup | null;
+  workboardCredMaintenanceTimer?: NodeJS.Timeout;
+};
 
 export function clearCredentialManagerCacheForTests() {
-  cachedMetrics = null;
-  inflightInspect = null;
+  globalCredState.workboardCredCachedMetrics = null;
+  globalCredState.workboardCredInflightOp = null;
+  globalCredState.workboardCredLastAutoCleanup = null;
 }
 
-async function runWindowsCredentialStore(clean: boolean, maxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS): Promise<RawCredentialMetrics> {
+async function runWindowsCredentialStore(
+  mode: "inspect" | "auto" | "manual",
+  maxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS,
+  forceWatermarkTrim = false,
+): Promise<RawCredentialMetrics> {
   const { stdout } = await executeFile(
     windowsPowerShellExecutable(),
-    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", buildCleanOrInspectPowerShell(clean, maxAgeDays)],
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      buildManageStorePowerShell(mode, maxAgeDays, forceWatermarkTrim),
+    ],
     { windowsHide: true, timeout: 15_000 },
   );
   const parsed = rawMetricsSchema.parse(JSON.parse(stdout.trim()));
-  cachedMetrics = { expiresAt: Date.now() + CREDENTIAL_CACHE_TTL_MS, value: parsed };
+  globalCredState.workboardCredCachedMetrics = {
+    expiresAt: Date.now() + CREDENTIAL_CACHE_TTL_MS,
+    value: parsed,
+  };
+  if (mode === "auto" && parsed.deletedCount > 0) {
+    globalCredState.workboardCredLastAutoCleanup = {
+      deletedCount: parsed.deletedCount,
+      freedBytes: parsed.freedBytes,
+      cleanedAt: new Date().toISOString(),
+    };
+    console.info(
+      `[credential-manager] Auto-compacted ${parsed.deletedCount} older Copilot MCP credentials (${Math.round(parsed.freedBytes / 1024)} KB freed; ${parsed.totalCount} entries / ${Math.round(parsed.totalBytes / 1024)} KB remaining).`,
+    );
+  }
   return parsed;
 }
 
-async function readWindowsCredentialMetrics(forceRefresh = false): Promise<RawCredentialMetrics | null> {
+async function executeSerializedStoreOp(
+  mode: "inspect" | "auto" | "manual",
+  maxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS,
+  forceWatermarkTrim = false,
+): Promise<RawCredentialMetrics> {
+  const previous = globalCredState.workboardCredInflightOp ?? Promise.resolve(null);
+  const current = previous
+    .catch(() => null)
+    .then(() => runWindowsCredentialStore(mode, maxAgeDays, forceWatermarkTrim))
+    .finally(() => {
+      if (globalCredState.workboardCredInflightOp === current) {
+        globalCredState.workboardCredInflightOp = null;
+      }
+    });
+  globalCredState.workboardCredInflightOp = current;
+  return current;
+}
+
+async function readOrAutoManageCredentialMetrics(options: {
+  forceRefresh?: boolean;
+  autoManage?: boolean;
+  forceWatermarkTrim?: boolean;
+} = {}): Promise<RawCredentialMetrics | null> {
   if (process.platform !== "win32" || process.env.NODE_ENV === "test") return null;
-  if (!forceRefresh && cachedMetrics && cachedMetrics.expiresAt > Date.now()) {
-    return cachedMetrics.value;
+  const { forceRefresh = false, autoManage = true, forceWatermarkTrim = false } = options;
+  const cached = globalCredState.workboardCredCachedMetrics;
+  if (
+    !forceRefresh &&
+    !forceWatermarkTrim &&
+    cached &&
+    cached.expiresAt > Date.now() &&
+    cached.value.totalCount < CREDENTIAL_AUTO_TRIM_COUNT &&
+    cached.value.totalBytes < CREDENTIAL_AUTO_TRIM_BYTES
+  ) {
+    return cached.value;
   }
-  if (!forceRefresh && inflightInspect) return inflightInspect;
-  const pending = runWindowsCredentialStore(false).finally(() => {
-    if (inflightInspect === pending) inflightInspect = null;
-  });
-  inflightInspect = pending;
-  return pending;
+  return executeSerializedStoreOp(
+    autoManage ? "auto" : "inspect",
+    CREDENTIAL_STALE_MAX_AGE_DAYS,
+    forceWatermarkTrim,
+  );
 }
 
 export function composeCredentialManagerStatus(options: {
-  metrics: Pick<RawCredentialMetrics, "totalCount" | "totalBytes" | "staleCopilotCount" | "staleCopilotBytes">;
+  metrics: Pick<
+    RawCredentialMetrics,
+    | "totalCount"
+    | "totalBytes"
+    | "staleCopilotCount"
+    | "staleCopilotBytes"
+    | "reclaimableCopilotCount"
+    | "reclaimableCopilotBytes"
+  >;
   lastWriteFailureAt: string | null;
   verifiedAfterFailure?: boolean;
   staleMaxAgeDays?: number;
+  autoManaged?: boolean;
+  lastAutoCleanup?: CaseIqCredentialManagerAutoCleanup | null;
 }): CaseIqCredentialManagerStatus {
-  const { metrics, lastWriteFailureAt, verifiedAfterFailure = false, staleMaxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS } = options;
-  const nearLimit = metrics.totalBytes >= CREDENTIAL_QUOTA_WARNING_BYTES || metrics.totalCount >= CREDENTIAL_QUOTA_WARNING_COUNT;
-  const unresolvedWriteFailure = Boolean(lastWriteFailureAt && !verifiedAfterFailure && (nearLimit || metrics.staleCopilotCount > 0));
+  const {
+    metrics,
+    lastWriteFailureAt,
+    verifiedAfterFailure = false,
+    staleMaxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS,
+    autoManaged,
+    lastAutoCleanup,
+  } = options;
+  const nearLimit =
+    metrics.totalBytes >= CREDENTIAL_QUOTA_WARNING_BYTES ||
+    metrics.totalCount >= CREDENTIAL_QUOTA_WARNING_COUNT;
+  const unresolvedWriteFailure = Boolean(
+    lastWriteFailureAt && !verifiedAfterFailure && (nearLimit || metrics.staleCopilotCount > 0),
+  );
   return {
     supported: true,
     quotaExceeded: unresolvedWriteFailure || nearLimit,
@@ -266,6 +689,14 @@ export function composeCredentialManagerStatus(options: {
     staleCopilotCount: metrics.staleCopilotCount,
     staleCopilotBytes: metrics.staleCopilotBytes,
     staleMaxAgeDays,
+    ...(metrics.reclaimableCopilotCount !== undefined
+      ? { reclaimableCopilotCount: metrics.reclaimableCopilotCount }
+      : {}),
+    ...(metrics.reclaimableCopilotBytes !== undefined
+      ? { reclaimableCopilotBytes: metrics.reclaimableCopilotBytes }
+      : {}),
+    ...(autoManaged !== undefined ? { autoManaged } : {}),
+    ...(lastAutoCleanup !== undefined ? { lastAutoCleanup } : {}),
   };
 }
 
@@ -273,22 +704,35 @@ export async function inspectWindowsCredentialManager(options: {
   sessionHome?: string | null;
   verifiedAt?: string | null;
   forceRefresh?: boolean;
+  autoManage?: boolean;
   metricsOverride?: RawCredentialMetrics | null;
 } = {}): Promise<CaseIqCredentialManagerStatus | null> {
-  const [metrics, rawFailureAt] = await Promise.all([
-    options.metricsOverride !== undefined
-      ? Promise.resolve(options.metricsOverride)
-      : readWindowsCredentialMetrics(options.forceRefresh).catch(() => null),
-    inspectSessionCredWriteFailure(options.sessionHome ?? null).catch(() => null),
-  ]);
-  if (!metrics && !rawFailureAt) return null;
+  const rawFailureAt = await inspectSessionCredWriteFailure(options.sessionHome ?? null).catch(() => null);
   const verifiedAfterFailure = Boolean(
     rawFailureAt && options.verifiedAt && Date.parse(options.verifiedAt) > Date.parse(rawFailureAt) + 5000,
   );
+  const hasUnresolvedFailure = Boolean(rawFailureAt && !verifiedAfterFailure);
+
+  const metrics =
+    options.metricsOverride !== undefined
+      ? options.metricsOverride
+      : await readOrAutoManageCredentialMetrics({
+          forceRefresh: options.forceRefresh,
+          autoManage: options.autoManage ?? true,
+          forceWatermarkTrim: hasUnresolvedFailure,
+        }).catch(() => null);
+
+  if (!metrics && !rawFailureAt) return null;
   return composeCredentialManagerStatus({
     metrics: metrics ?? { totalCount: 0, totalBytes: 0, staleCopilotCount: 0, staleCopilotBytes: 0 },
     lastWriteFailureAt: rawFailureAt,
     verifiedAfterFailure,
+    ...(options.metricsOverride === undefined
+      ? {
+          autoManaged: options.autoManage ?? true,
+          lastAutoCleanup: globalCredState.workboardCredLastAutoCleanup ?? null,
+        }
+      : {}),
   });
 }
 
@@ -302,7 +746,7 @@ export async function cleanStaleCopilotCredentials(options: {
   }
   const metrics = options.runner
     ? await options.runner(maxAgeDays)
-    : await runWindowsCredentialStore(true, maxAgeDays);
+    : await executeSerializedStoreOp("manual", maxAgeDays, true);
   return {
     deletedCount: metrics.deletedCount,
     freedBytes: metrics.freedBytes,
@@ -312,4 +756,29 @@ export async function cleanStaleCopilotCredentials(options: {
     remainingStaleCopilotBytes: metrics.staleCopilotBytes,
     staleMaxAgeDays: maxAgeDays,
   };
+}
+
+export async function ensureWindowsCredentialManagerHeadroom(): Promise<void> {
+  if (process.platform !== "win32" || process.env.NODE_ENV === "test") return;
+  try {
+    await readOrAutoManageCredentialMetrics({ autoManage: true });
+  } catch (error) {
+    console.warn("[credential-manager] Auto-compaction check skipped:", error);
+  }
+}
+
+export function startWindowsCredentialManagerMaintenance(): void {
+  if (
+    process.platform !== "win32" ||
+    process.env.NODE_ENV === "test" ||
+    globalCredState.workboardCredMaintenanceTimer
+  ) {
+    return;
+  }
+  void ensureWindowsCredentialManagerHeadroom();
+  const timer = setInterval(() => {
+    void ensureWindowsCredentialManagerHeadroom();
+  }, CREDENTIAL_MAINTENANCE_INTERVAL_MS);
+  timer.unref();
+  globalCredState.workboardCredMaintenanceTimer = timer;
 }

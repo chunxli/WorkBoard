@@ -23,6 +23,7 @@ import {
 import { newCaseIqMcpConfiguration } from "@/lib/caseiq-mcp-sessions";
 import { nativeMcpPermissionRules } from "../../scripts/native-mcp-permissions.mjs";
 import { ensureOAuthDirectory, sharedOAuthFailureReason } from "../../scripts/native-shared-oauth.mjs";
+import { ensureWindowsCredentialManagerHeadroom } from "@/lib/windows-credential-manager";
 import {
   nativeSessionBindingHome, readNativeSessionBindingSync, saveNativeSessionBinding,
 } from "@/lib/native-session-bindings";
@@ -165,6 +166,7 @@ async function prepareCaseIqExecution(options: {
     ...options.launch, packs: prior.packs, caseNumber: prior.caseNumber, sendPrompt: options.mode === "prompt",
   } : options.launch;
   options.onStartupStage?.("session");
+  await ensureWindowsCredentialManagerHeadroom();
   await ensurePrivateRuntimeDirectory(stateRoot);
   const attemptId = randomUUID();
   const directory = options.mode === "prompt"

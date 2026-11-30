@@ -31,5 +31,8 @@ export async function register() {
     const { startScheduler } = await import("@/lib/scheduler");
     startScheduler();
     startCaseIqRunRecovery();
+
+    const { startWindowsCredentialManagerMaintenance } = await import("@/lib/windows-credential-manager");
+    startWindowsCredentialManagerMaintenance();
   }
 }

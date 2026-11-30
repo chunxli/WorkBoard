@@ -396,6 +396,8 @@ export function CaseIqAuthenticationPanel({ authentication }: {
   const failure = error ?? (status?.operation && ["failed", "unconfirmed"].includes(status.operation.status) &&
     !pendingAutomatic ? status.operation.message : null);
   const credManager = status?.credentialManager;
+  const cleanableCount = credManager ? (credManager.reclaimableCopilotCount ?? credManager.staleCopilotCount) : 0;
+  const cleanableBytes = credManager ? (credManager.reclaimableCopilotBytes ?? credManager.staleCopilotBytes) : 0;
   const quotaAlert = Boolean(credManager?.quotaExceeded);
   const activeReservation = opening || uncertain || Boolean(status?.operation?.reserved);
   const canStopToSignIn = Boolean((status?.canStopRunsToSignIn || stoppingRuns) && !activeReservation && !connected);
@@ -409,7 +411,7 @@ export function CaseIqAuthenticationPanel({ authentication }: {
     : authentication.checking || !status ? "Checking..."
     : status.operation?.reserved ? connected ? "OAuth checked · Close Terminal"
       : status.operation.phase === "native-started" ? "Waiting for TSE sign-in" : "Preparing Session"
-      : quotaAlert ? `Credential Manager full · ${credManager?.staleCopilotCount ?? 0} stale`
+      : quotaAlert ? `Credential Manager full · ${cleanableCount} stale`
       : connected ? `OAuth checked · ${status.connection?.toolCount} tools`
         : status.connection?.status === "needs-auth"
           ? status.automaticSignIn && !status.automaticSignIn.attempted && !status.available
@@ -432,20 +434,25 @@ export function CaseIqAuthenticationPanel({ authentication }: {
       <p className="text-neutral-300">
         Without a saved refresh token, later Runs in the same Session will repeatedly reopen Terminal after the short-lived access token expires.
         Current usage: {credManager.totalCount} entries ({formatCredentialKilobytes(credManager.totalBytes)}).
-        {credManager.staleCopilotCount > 0
-          ? ` ${credManager.staleCopilotCount} stale Copilot MCP entries older than ${credManager.staleMaxAgeDays} days (${formatCredentialKilobytes(credManager.staleCopilotBytes)}) can be safely removed.`
+        {cleanableCount > 0
+          ? ` ${cleanableCount} older Copilot MCP entries (${formatCredentialKilobytes(cleanableBytes)}) can be safely removed.`
           : " Remove unused generic entries in Windows Credential Manager to free space."}
       </p>
-      {credManager.staleCopilotCount > 0 && authentication.cleanCredentials && (
+      {cleanableCount > 0 && authentication.cleanCredentials && (
         <button type="button" className="ui-subtle-button" disabled={Boolean(authentication.cleaningCredentials)}
           onClick={() => { void authentication.cleanCredentials?.(); }}>
           <Trash2 size={13} aria-hidden="true" />
           {authentication.cleaningCredentials
             ? "Cleaning stale MCP credentials..."
-            : `Clean ${credManager.staleCopilotCount} stale MCP credentials`}
+            : `Clean ${cleanableCount} stale MCP credentials`}
         </button>
       )}
     </div>}
+    {!quotaAlert && credManager?.lastAutoCleanup && credManager.lastAutoCleanup.deletedCount > 0 && (
+      <p role="status" className="mb-2 text-emerald-400">
+        Auto-managed Windows Credential Manager space: freed {credManager.lastAutoCleanup.deletedCount} older Copilot MCP credentials ({formatCredentialKilobytes(credManager.lastAutoCleanup.freedBytes)}; {credManager.totalCount} entries / {formatCredentialKilobytes(credManager.totalBytes)} remaining).
+      </p>
+    )}
     {authentication.credentialNotice && <p role="status" className="mb-2 text-emerald-400">
       Cleaned {authentication.credentialNotice.deletedCount} stale Copilot MCP credentials ({formatCredentialKilobytes(authentication.credentialNotice.freedBytes)} freed; {authentication.credentialNotice.remainingCount} total entries remaining). Sign in once more when prompted so SupportIQ can persist its refresh token.
     </p>}
@@ -549,11 +556,11 @@ export function CaseIqSignInCallout({ authentication }: {
         </label>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        {credManager?.quotaExceeded && credManager.staleCopilotCount > 0 && authentication.cleanCredentials && (
+        {credManager?.quotaExceeded && (credManager.reclaimableCopilotCount ?? credManager.staleCopilotCount) > 0 && authentication.cleanCredentials && (
           <button type="button" className="ui-subtle-button" disabled={Boolean(authentication.cleaningCredentials) || authentication.stoppingRuns}
             onClick={() => { void authentication.cleanCredentials?.(); }}>
             <Trash2 size={13} aria-hidden="true" />
-            {authentication.cleaningCredentials ? "Cleaning..." : `Clean ${credManager.staleCopilotCount} stale credentials`}
+            {authentication.cleaningCredentials ? "Cleaning..." : `Clean ${credManager.reclaimableCopilotCount ?? credManager.staleCopilotCount} stale credentials`}
           </button>
         )}
         {canStopToSignIn ? (

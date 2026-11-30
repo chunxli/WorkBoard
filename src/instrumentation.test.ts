@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   keepAwake: vi.fn(), recovery: vi.fn(), caseIqRecoveryStart: vi.fn(), terminalReconcile: vi.fn(), terminalStart: vi.fn(),
   directoryReconcile: vi.fn(), directoryStart: vi.fn(), notify: vi.fn(), notificationStart: vi.fn(), scheduler: vi.fn(),
+  credMaintenanceStart: vi.fn(),
 }));
 vi.mock("@/lib/keep-awake", () => ({ preventSystemSleep: mocks.keepAwake }));
 vi.mock("@/lib/run-recovery", () => ({ recoverRuns: mocks.recovery, startCaseIqRunRecovery: mocks.caseIqRecoveryStart }));
@@ -16,6 +17,9 @@ vi.mock("@/lib/notification-dispatcher", () => ({
   dispatchPendingSystemNotifications: mocks.notify, startSystemNotificationDispatcher: mocks.notificationStart,
 }));
 vi.mock("@/lib/scheduler", () => ({ startScheduler: mocks.scheduler }));
+vi.mock("@/lib/windows-credential-manager", () => ({
+  startWindowsCredentialManagerMaintenance: mocks.credMaintenanceStart,
+}));
 import { register } from "./instrumentation";
 
 beforeEach(() => { vi.resetAllMocks(); });
@@ -33,6 +37,7 @@ describe("Work directory background reconciliation startup", () => {
     expect(mocks.directoryReconcile.mock.invocationCallOrder[0]).toBeLessThan(mocks.directoryStart.mock.invocationCallOrder[0]);
     expect(mocks.directoryStart.mock.invocationCallOrder[0]).toBeLessThan(mocks.scheduler.mock.invocationCallOrder[0]);
     expect(mocks.scheduler.mock.invocationCallOrder[0]).toBeLessThan(mocks.caseIqRecoveryStart.mock.invocationCallOrder[0]);
+    expect(mocks.credMaintenanceStart).toHaveBeenCalledOnce();
   });
 
   it("does not start directory scans in non-Node runtimes", async () => {
@@ -41,5 +46,6 @@ describe("Work directory background reconciliation startup", () => {
     expect(mocks.directoryReconcile).not.toHaveBeenCalled();
     expect(mocks.directoryStart).not.toHaveBeenCalled();
     expect(mocks.caseIqRecoveryStart).not.toHaveBeenCalled();
+    expect(mocks.credMaintenanceStart).not.toHaveBeenCalled();
   });
 });

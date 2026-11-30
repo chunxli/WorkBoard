@@ -5,10 +5,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   cleanStaleCopilotCredentials,
   composeCredentialManagerStatus,
+  CREDENTIAL_PROTECTED_RECENT_GROUPS,
+  CREDENTIAL_TARGET_LOW_COUNT,
+  extractCopilotMcpGroupKey,
   extractLatestCredWriteFailureAt,
   inspectSessionCredWriteFailure,
   inspectWindowsCredentialManager,
   isStaleEligibleCopilotMcpTarget,
+  planCopilotCredentialCompaction,
+  type CredentialMetadataEntry,
 } from "./windows-credential-manager";
 
 let root: string;
@@ -117,5 +122,66 @@ describe("Windows Credential Manager quota inspection and safe cleanup", () => {
       remainingStaleCopilotBytes: 0,
       staleMaxAgeDays: 7,
     });
+  });
+
+  it("auto-compacts same-week Copilot MCP chunk groups atomically below the low-water mark without touching non-Copilot or active groups", () => {
+    const nowMs = Date.parse("2026-11-30T07:00:00.000Z");
+    const entries: CredentialMetadataEntry[] = [
+      { targetName: "gh:github.com", credType: 1, sizeBytes: 120, lastWrittenMs: nowMs - 86_400_000 * 30 },
+      { targetName: "https://github.com/enterprises/microsoft:user.copilot-cli", credType: 1, sizeBytes: 300, lastWrittenMs: nowMs - 86_400_000 * 60 },
+    ];
+
+    // Create 60 Copilot MCP chunk groups (4 entries each = 240 entries) all within the last 3 days (< 7d old!)
+    for (let groupIndex = 0; groupIndex < 60; groupIndex++) {
+      const hex1 = groupIndex.toString(16).padStart(64, "a");
+      const hex2 = groupIndex.toString(16).padStart(32, "b");
+      const ageMinutes = (60 - groupIndex) * 30; // 30m .. 1800m (30 hours) old
+      const oauthTarget = `${hex1}.copilot-mcp-oauth`;
+      entries.push({
+        targetName: oauthTarget,
+        credType: 1,
+        sizeBytes: 252,
+        lastWrittenMs: nowMs - ageMinutes * 60_000,
+      });
+      for (let chunk = 0; chunk < 3; chunk++) {
+        entries.push({
+          targetName: `copilot-keychain-chunk.${hex1}.${hex2}.${chunk}`,
+          credType: 1,
+          sizeBytes: 1850,
+          lastWrittenMs: nowMs - ageMinutes * 60_000 + chunk * 100,
+        });
+      }
+    }
+
+    expect(entries).toHaveLength(242);
+    const plan = planCopilotCredentialCompaction(entries, { mode: "auto", nowMs });
+
+    expect(plan.deletedCount).toBeGreaterThan(140);
+    expect(plan.remainingCount).toBeLessThanOrEqual(CREDENTIAL_TARGET_LOW_COUNT);
+    expect(plan.staleCopilotCount).toBe(0);
+
+    // Non-Copilot credentials are never deleted
+    expect(plan.deleteTargets).not.toContain("gh:github.com");
+    expect(plan.deleteTargets).not.toContain("https://github.com/enterprises/microsoft:user.copilot-cli");
+
+    // Newest 14 groups (top 7 chunk groups + top 7 oauth groups) remain completely untouched
+    const newestHex1 = (59).toString(16).padStart(64, "a");
+    const newestHex2 = (59).toString(16).padStart(32, "b");
+    expect(plan.deleteTargets).not.toContain(`${newestHex1}.copilot-mcp-oauth`);
+    expect(plan.deleteTargets).not.toContain(`copilot-keychain-chunk.${newestHex1}.${newestHex2}.0`);
+
+    // Every deleted chunk group is deleted atomically (all 3 chunks together, never partial)
+    const deletedSet = new Set(plan.deleteTargets);
+    for (let groupIndex = 0; groupIndex < 60; groupIndex++) {
+      const hex1 = groupIndex.toString(16).padStart(64, "a");
+      const hex2 = groupIndex.toString(16).padStart(32, "b");
+      expect(extractCopilotMcpGroupKey(`copilot-keychain-chunk.${hex1}.${hex2}.0`, 1)).toBe(`chunk:${hex1}.${hex2}`);
+      const c0 = deletedSet.has(`copilot-keychain-chunk.${hex1}.${hex2}.0`);
+      const c1 = deletedSet.has(`copilot-keychain-chunk.${hex1}.${hex2}.1`);
+      const c2 = deletedSet.has(`copilot-keychain-chunk.${hex1}.${hex2}.2`);
+      expect(c0).toBe(c1);
+      expect(c1).toBe(c2);
+    }
+    expect(CREDENTIAL_PROTECTED_RECENT_GROUPS).toBeGreaterThanOrEqual(10);
   });
 });
