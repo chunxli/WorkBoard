@@ -852,6 +852,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-conversation-sidebar {
+  position: relative;
   grid-area: tabs;
   display: flex;
   min-width: 0;
@@ -912,6 +913,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 .work-conversation-panel,
 .work-secondary-panel,
 .work-files-panel {
+  position: relative;
   grid-area: panels;
   min-width: 0;
   min-height: 0;
@@ -1053,6 +1055,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-paired-grid {
+  position: relative;
   display: grid;
   flex: 1;
   min-height: 0;
@@ -1157,6 +1160,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-paired-lane {
+  position: relative;
   --lane-accent: var(--blue-400);
   min-width: 0;
   min-height: 0;
@@ -1778,6 +1782,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 
 .work-detail-layout .work-conversation-log,
 .work-detail-layout .work-raw-output {
+  position: relative;
   min-height: 0;
   max-height: none;
   flex: 1;
@@ -2089,6 +2094,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 .work-detail-page .work-conversation-log > article .markdown-result > :last-child { margin-bottom: 0; }
 
 .assistant-reply-copy-footer {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -2217,7 +2223,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
