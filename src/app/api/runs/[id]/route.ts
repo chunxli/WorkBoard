@@ -6,7 +6,7 @@ import { prisma } from "@/lib/prisma";
 import { getRunDiff } from "@/lib/git-safety";
 import { getSessionUserId } from "@/lib/session";
 import { ownedRunWhere } from "@/lib/run-access";
-import { readRunLogTail } from "@/lib/run-artifacts";
+import { assertSafeRunFilePath, readRunLogTail } from "@/lib/run-artifacts";
 import { getRunStatusSnapshot } from "@/lib/run-status";
 import { getCaseIqStartup } from "@/lib/caseiq-startup-state";
 import { assertPairedRunArtifactLocation } from "@/lib/work-pair-directories";
@@ -61,32 +61,60 @@ export async function GET(
   if (req.nextUrl.searchParams.get("view") === "live") {
     const run = await prisma.run.findFirst({
       where: ownedRunWhere(userId, id),
-      select: { id: true, status: true, logPath: true, outputDir: true, engine: true, providerId: true,
-        executionPath: true, copilotSessionId: true, work: { select: { directoryPath: true, sessionPair: true } } },
+      select: {
+        id: true, status: true, logPath: true, outputDir: true, engine: true, providerId: true,
+        executionPath: true, copilotSessionId: true,
+        work: { select: { directoryPath: true, sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+      },
     });
     if (!run) return NextResponse.json({ error: "Not found" }, { status: 404, headers });
-    if (run.work?.sessionPair) {
+    if (run.work?.sessionPair || (run.work?.sessionSlots && run.work.sessionSlots.length > 0)) {
       try { await assertPairedRunArtifactLocation(run.work, run); }
       catch { return NextResponse.json({ error: "The original paired Run output could not be verified." }, { status: 409, headers }); }
     }
-    const log = run.logPath ? await readRunLogTail(run.logPath).catch(() => "") : "";
+    const log = run.logPath
+      ? await assertSafeRunFilePath(run.logPath, {
+          workDirectory: run.work?.directoryPath,
+          executionPath: run.executionPath,
+          isWorkRun: Boolean(run.work),
+        })
+          .then((safeLog) => readRunLogTail(safeLog))
+          .catch(() => "")
+      : "";
     return NextResponse.json({ status: run.status, log }, { headers });
   }
 
   const run = await prisma.run.findFirst({
     where: ownedRunWhere(userId, id),
-    include: { task: { include: { repo: true } }, work: { include: { sessionPair: true } } },
+    include: {
+      task: { include: { repo: true } },
+      work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+    },
   });
   if (!run) return NextResponse.json({ error: "Not found" }, { status: 404, headers });
-  if (run.work?.sessionPair) {
+  if (run.work?.sessionPair || (run.work?.sessionSlots && run.work.sessionSlots.length > 0)) {
     try { await assertPairedRunArtifactLocation(run.work, run); }
     catch { return NextResponse.json({ error: "The original paired Run output could not be verified." }, { status: 409, headers }); }
   }
 
-  const log = run.logPath ? await readFile(run.logPath, "utf8").catch(() => "") : "";
+  const log = run.logPath
+    ? await assertSafeRunFilePath(run.logPath, {
+        workDirectory: run.work?.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: Boolean(run.work),
+      })
+        .then((safeLog) => readFile(safeLog, "utf8"))
+        .catch(() => "")
+    : "";
 
   const diff = run.outputDir
-    ? await readFile(path.join(run.outputDir, "diff.patch"), "utf8").catch(() => "")
+    ? await assertSafeRunFilePath(path.join(run.outputDir, "diff.patch"), {
+        workDirectory: run.work?.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: Boolean(run.work),
+      })
+        .then((safeDiff) => readFile(safeDiff, "utf8"))
+        .catch(() => "")
     : await getRunDiff(run);
 
   return NextResponse.json({ ...run, log, diff }, { headers });

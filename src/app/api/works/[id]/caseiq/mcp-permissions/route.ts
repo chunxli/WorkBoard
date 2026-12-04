@@ -34,7 +34,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if (!input.success) return NextResponse.json({ error: "A valid CaseIQ Run ID is required." }, { status: 400, headers });
   try {
     return NextResponse.json(await getCaseIqMcpPermissionStatus(userId, (await params).id, input.data.runId,
-      localTerminalAvailable(request.headers.get("host") ?? request.nextUrl.hostname)), { headers });
+      localTerminalAvailable(request.headers.get("host") ?? request.nextUrl.hostname, process.env, request.headers.get("x-forwarded-host"))), { headers });
   } catch (error) { return failure(error); }
 }
 
@@ -44,7 +44,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   const origin = request.headers.get("origin");
   const expectedOrigin = `${request.nextUrl.protocol}//${request.headers.get("host") ?? request.nextUrl.host}`;
   if (origin && origin !== expectedOrigin) return NextResponse.json({ error: "Cross-origin tool approval is not allowed." }, { status: 403, headers });
-  if (!localTerminalAvailable(request.headers.get("host") ?? request.nextUrl.hostname)) {
+  if (!localTerminalAvailable(request.headers.get("host") ?? request.nextUrl.hostname, process.env, request.headers.get("x-forwarded-host"))) {
     return NextResponse.json({ error: "Change tool approvals on the Work's local Windows host." }, { status: 403, headers });
   }
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {

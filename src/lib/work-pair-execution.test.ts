@@ -500,4 +500,114 @@ describe("paired Work admission and execution using isolated SQLite", () => {
     expect((await readdir(work.directoryPath)).some((entry) => entry.startsWith("work-results-"))).toBe(false);
     await expect(assertPairedInputDirectory(installation, installation)).rejects.toThrow("separate from the CaseIQ checkout");
   });
+
+  it("launches 3 concurrent CLI/CaseIQ sessions with independent per-session model and Advanced settings and supports selective follow-up", async () => {
+    const started = await startPairedWork(work.userId, work.id, [
+      {
+        engine: "CLI",
+        label: "Fast CLI",
+        model: "gpt-5.4",
+        fallbackModel: "gpt-5-mini",
+        reasoningEffort: "low",
+        contextTier: "default",
+        permissionMode: "full",
+        outputFormat: "text",
+        timeoutSeconds: 600,
+      },
+      {
+        engine: "CLI",
+        model: "claude-sonnet-4",
+        agent: "reviewer",
+        reasoningEffort: "high",
+        contextTier: "long_context",
+        permissionMode: "default",
+        outputFormat: "json",
+        timeoutSeconds: 1800,
+      },
+      {
+        engine: "CASEIQ",
+        model: "claude-opus-4.6",
+        reasoningEffort: "high",
+        permissionMode: "default",
+        outputFormat: "json",
+        timeoutSeconds: null,
+      },
+    ]);
+
+    expect(started.runs).toHaveLength(3);
+    expect(started.runs.map((r) => ({ slotKey: r.slotKey, lane: r.lane, label: r.label }))).toEqual([
+      { slotKey: "s1", lane: "CLI", label: "Fast CLI" },
+      { slotKey: "s2", lane: "CLI", label: "Copilot CLI 2" },
+      { slotKey: "s3", lane: "CASEIQ", label: "CaseIQ" },
+    ]);
+    expect(mocks.enqueue).toHaveBeenCalledTimes(3);
+
+    const savedSlots = await db.workSessionSlot.findMany({
+      where: { workId: work.id },
+      orderBy: { position: "asc" },
+    });
+    expect(savedSlots).toHaveLength(3);
+    expect(savedSlots.map((s) => s.folderName)).toEqual(["copilot-cli-1", "copilot-cli-2", "caseiq"]);
+
+    const savedRuns = await db.run.findMany({ where: { workId: work.id } });
+    const runBySession = new Map(savedRuns.map((r) => [r.copilotSessionId, r]));
+    expect(runBySession.get(savedSlots[0].sessionId)).toMatchObject({
+      engine: "CLI",
+      model: "gpt-5.4",
+      fallbackModel: "gpt-5-mini",
+      reasoningEffort: "low",
+      permissionMode: "full",
+      timeoutSeconds: 600,
+    });
+    expect(runBySession.get(savedSlots[1].sessionId)).toMatchObject({
+      engine: "CLI",
+      model: "claude-sonnet-4",
+      agent: "reviewer",
+      reasoningEffort: "high",
+      contextTier: "long_context",
+      permissionMode: "default",
+      outputFormat: "json",
+      timeoutSeconds: 1800,
+    });
+    expect(runBySession.get(savedSlots[2].sessionId)).toMatchObject({
+      engine: "CASEIQ",
+      providerId: "caseiq",
+      model: "claude-opus-4.6",
+      reasoningEffort: "high",
+      permissionMode: "default",
+      outputFormat: "json",
+    });
+
+    // Selective follow-up targeting s1 and s3 (skipping s2)
+    const followUp = await sendPairedFollowUp(work.userId, work.id, {
+      action: "follow-up",
+      requestId: randomUUID(),
+      prompt: "Compare findings across selected sessions",
+      targets: [
+        { lane: "CLI", slotKey: "s1", expectedParentRunId: started.runs[0].runId },
+        { lane: "CASEIQ", slotKey: "s3", expectedParentRunId: started.runs[2].runId },
+      ],
+      attachmentIds: [],
+    });
+    expect(followUp.runs).toHaveLength(2);
+    expect(followUp.runs.map((r) => r.slotKey)).toEqual(["s1", "s3"]);
+    const followUpRunS1 = await db.run.findUniqueOrThrow({ where: { id: followUp.runs[0].runId } });
+    expect(followUpRunS1.model).toBe("gpt-5.4");
+    expect(followUpRunS1.permissionMode).toBe("full");
+    expect(await db.run.count({ where: { workId: work.id } })).toBe(5);
+  });
+
+  it("starts a pure multi-CLI Work (up to 5 sessions) without requiring CaseIQ installation", async () => {
+    mocks.installation.mockRejectedValue(new Error("CaseIQ is not installed"));
+    const started = await startPairedWork(work.userId, work.id, [
+      { engine: "CLI", model: "m1", permissionMode: "default", outputFormat: "text", timeoutSeconds: null },
+      { engine: "CLI", model: "m2", permissionMode: "default", outputFormat: "text", timeoutSeconds: null },
+      { engine: "CLI", model: "m3", permissionMode: "default", outputFormat: "text", timeoutSeconds: null },
+      { engine: "CLI", model: "m4", permissionMode: "default", outputFormat: "text", timeoutSeconds: null },
+      { engine: "CLI", model: "m5", permissionMode: "default", outputFormat: "text", timeoutSeconds: null },
+    ]);
+    expect(started.runs).toHaveLength(5);
+    expect(mocks.installation).not.toHaveBeenCalled();
+    expect(mocks.enqueue).toHaveBeenCalledTimes(5);
+  });
 });

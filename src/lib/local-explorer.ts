@@ -1,9 +1,20 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
+import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
 export async function resolveExplorerDirectory(directoryPath: string): Promise<string> {
-  const resolved = path.resolve(directoryPath.trim());
+  const trimmed = directoryPath.trim();
+  if (!trimmed || /[\u0000\r\n]/.test(trimmed)) {
+    throw new Error("Invalid directory path");
+  }
+  if (isDisallowedUncPath(trimmed)) {
+    throw new Error("UNC network paths are disabled by default");
+  }
+  const resolved = path.resolve(trimmed);
+  if (isProtectedHostSecretPath(resolved)) {
+    throw new Error("Protected host secret directory cannot be opened");
+  }
   const info = await stat(resolved).catch(() => null);
   if (!info?.isDirectory()) throw new Error("Directory does not exist");
   return resolved;

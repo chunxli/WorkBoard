@@ -39,7 +39,9 @@ const globalForRecovery = globalThis as typeof globalThis & {
 };
 const caseIqRecoveryQueue = globalForRecovery.caseIqRecoveryQueue ??= new JobQueue(2);
 const caseIqRecoveryChecks = globalForRecovery.caseIqRecoveryChecks ??= new Map<string, Promise<void>>();
-const workRelation = { work: { include: { sessionPair: true } } } satisfies Prisma.RunInclude;
+const workRelation = {
+  work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+} satisfies Prisma.RunInclude;
 type InterruptedRun = Prisma.RunGetPayload<{ include: typeof workRelation }>;
 type InterruptedRunStatus = "FAILED" | "CANCELLED" | "TIMED_OUT";
 const caseIqTerminalSnapshot = z.object({

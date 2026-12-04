@@ -1,4 +1,5 @@
 import { execFile, type ChildProcess } from "node:child_process";
+import path from "node:path";
 import { stopOwnedProcess } from "../../scripts/owned-process.mjs";
 
 // Windows FILETIME stays a string so its 100-nanosecond precision is not lost.
@@ -20,9 +21,11 @@ export async function readWindowsProcessStartTime(pid: number): Promise<string |
     }
     finally { $item.Dispose() }
   `;
+  const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+  const powerShellExe = path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
   const value = await new Promise<string>((resolve, reject) => {
-    execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-      { windowsHide: true, timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+    execFile(powerShellExe, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
+      { cwd: system32, windowsHide: true, timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
   });
   if (value === "missing") return null;
   if (!WINDOWS_PROCESS_START_TIME.test(value)) throw new Error("Windows returned an invalid process identity.");

@@ -387,6 +387,23 @@ export function useCaseIqAuthentication(workId: string, runId: string | null, en
   };
 }
 
+export function isCaseIqAuthBannerNeeded(
+  authentication: ReturnType<typeof useCaseIqAuthentication>,
+): boolean {
+  const { status, error, opening, stoppingRuns, uncertain, cleaningCredentials, credentialNotice } = authentication;
+  if (opening || stoppingRuns || uncertain || cleaningCredentials || Boolean(credentialNotice) || Boolean(error)) {
+    return true;
+  }
+  if (!status) return false;
+  if (status.operation?.reserved) return true;
+  if (status.operation && ["failed", "unconfirmed"].includes(status.operation.status)) return true;
+  if (status.automaticSignIn && !status.automaticSignIn.attempted) return true;
+  if (status.connection?.status === "needs-auth") return true;
+  if (status.credentialManager?.quotaExceeded) return true;
+  if (status.oauthStorage?.mode === "session" && Boolean(status.oauthStorage.reason)) return true;
+  return false;
+}
+
 export function CaseIqAuthenticationPanel({ authentication }: {
   authentication: ReturnType<typeof useCaseIqAuthentication>;
 }) {

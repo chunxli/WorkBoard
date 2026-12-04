@@ -110,4 +110,52 @@ describe("paired Follow Up destinations", () => {
   it.each([[null, "both"], ["cli", "CLI"], ["caseiq", "CASEIQ"], ["unrecognized", "both"]])(
     "reads view %s as %s", (query, expected) => { expect(readPairedSessionView(query)).toBe(expected); },
   );
+
+  it("renders multi-session (3-5 slots) tabs, model chips, horizontal multi-lane layout, and toggleable targets", () => {
+    const slots = [
+      { slotKey: "s1", label: "Copilot CLI 1", engine: "CLI" as const, model: "gpt-5.4" },
+      { slotKey: "s2", label: "Copilot CLI 2", engine: "CLI" as const, model: "claude-sonnet-4" },
+      { slotKey: "s3", label: "CaseIQ", engine: "CASEIQ" as const, model: "claude-opus-4.6" },
+    ];
+    const markup = renderToStaticMarkup(
+      <PairedSessionPanels
+        view="both"
+        locked={false}
+        slots={slots}
+        setView={() => {}}
+        renderLane={(key) => <p>{key} stream</p>}
+      />,
+    );
+    expect(markup).toContain("All (3)");
+    expect(markup).toContain("gpt-5.4");
+    expect(markup).toContain("claude-sonnet-4");
+    expect(markup).toContain("claude-opus-4.6");
+    expect(markup).toContain('data-multi-lanes="true"');
+    expect(markup).toContain('aria-label="Jump to Copilot CLI 2"');
+    expect(markup).toContain('aria-label="Resize Copilot CLI 1 width"');
+    expect(markup).toContain('aria-label="Resize Copilot CLI 2 width"');
+    expect(markup).toContain('aria-label="Resize CaseIQ width"');
+    expect(markup.match(/role="separator"/g)).toHaveLength(3);
+    expect(readPairedSessionView("s2", slots)).toBe("s2");
+
+    const targetsMarkup = renderToStaticMarkup(
+      <PairedFollowUpTargets
+        view="both"
+        slots={slots}
+        selectedKeys={new Set(["s1", "s3"])}
+        onToggleTarget={() => {}}
+        controls={{
+          s1: { parentRunId: "r1", blockedReason: null, queued: false },
+          s2: { parentRunId: "r2", blockedReason: "Busy", queued: false },
+          s3: { parentRunId: "r3", blockedReason: null, queued: true },
+        }}
+        blockedReason={null}
+        locked={false}
+        hintId="multi-hints"
+      />,
+    );
+    expect(targetsMarkup).toContain('data-state="excluded"');
+    expect(targetsMarkup).toContain("Skipped");
+    expect(targetsMarkup).not.toContain("Busy");
+  });
 });

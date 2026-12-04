@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { getSessionUserId } from "@/lib/session";
 import {
   listDirectoryPromptFiles,
@@ -9,6 +10,9 @@ import {
 export async function GET(req: NextRequest) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json({ error: "Local prompt browsing is only available on loopback" }, { status: 403 });
+  }
 
   const directoryPath = req.nextUrl.searchParams.get("path")?.trim();
   const promptFileName = req.nextUrl.searchParams.get("file")?.trim();

@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { resolveRepoWorkdir } from "@/lib/repo-workdir";
 import { getSessionUserId } from "@/lib/session";
 import { provisionWorkDirectory, unregisterWorkDirectory } from "@/lib/work-files";
 
-export async function POST() {
+export async function POST(req: NextRequest) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const canUseLocalPaths = localHostFilesystemAllowedForRequest(req);
 
   const tasks = await prisma.task.findMany({
     where: { workId: null, repo: { userId } },
@@ -19,6 +21,13 @@ export async function POST() {
   const failed: Array<{ taskId: string; error: string }> = [];
 
   for (const task of tasks) {
+    if (task.repo.sourceType === "LOCAL_PATH" && !canUseLocalPaths) {
+      failed.push({
+        taskId: task.id,
+        error: "Local filesystem repositories can only be migrated on loopback",
+      });
+      continue;
+    }
     const workId = randomUUID();
     let diskRecord: Awaited<ReturnType<typeof provisionWorkDirectory>> | null = null;
     try {

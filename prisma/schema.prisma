@@ -194,6 +194,7 @@ model Work {
   conversationPins WorkConversationPin[]
   experiments    Experiment[]
   sessionPair    WorkSessionPair?
+  sessionSlots   WorkSessionSlot[]
 
   @@unique([userId, canonicalPath, promptFileName])
   @@index([userId, status, updatedAt])
@@ -206,6 +207,33 @@ model WorkSessionPair {
   work            Work   @relation(fields: [workId], references: [id], onDelete: Cascade)
   cliSessionId    String @unique
   caseIqSessionId String @unique
+}
+
+model WorkSessionSlot {
+  id              String     @id @default(cuid())
+  workId          String
+  work            Work       @relation(fields: [workId], references: [id], onDelete: Cascade)
+  position        Int
+  slotKey         String
+  label           String
+  engine          WorkEngine
+  sessionId       String     @unique
+  resultsRoot     String
+  folderName      String
+  agent           String?
+  model           String?
+  fallbackModel   String?
+  contextTier     String?
+  reasoningEffort String?
+  permissionMode  String     @default("default")
+  outputFormat    String     @default("text")
+  timeoutSeconds  Int?
+  createdAt       DateTime   @default(now())
+
+  @@unique([workId, slotKey])
+  @@unique([workId, position])
+  @@unique([workId, folderName])
+  @@index([workId, position])
 }
 
 model WorkConversationPin {

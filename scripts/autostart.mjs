@@ -72,10 +72,64 @@ export function assertSafePath(file) {
   }
 }
 
+let cachedWindowsUserSid;
+const securedWindowsPaths = new Set();
+
+function getCurrentWindowsUserSid() {
+  if (cachedWindowsUserSid !== undefined) return cachedWindowsUserSid;
+  const whoami = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
+  const result = spawnSync(whoami, ["/user", "/fo", "csv", "/nh"], {
+    encoding: "utf8",
+    windowsHide: true,
+    timeout: 5_000,
+  });
+  if (result.error || result.status !== 0) {
+    cachedWindowsUserSid = null;
+    return null;
+  }
+  const match = result.stdout.trim().match(/,"?(S-1-[0-9-]+)"?\s*$/m);
+  cachedWindowsUserSid = match ? match[1] : null;
+  return cachedWindowsUserSid;
+}
+
+export function restrictWindowsPathAcl(targetPath, { isDirectory = true } = {}) {
+  if (process.platform !== "win32") return;
+  const resolved = path.resolve(targetPath);
+  const key = `${isDirectory ? "d" : "f"}:${resolved.toLowerCase()}`;
+  if (securedWindowsPaths.has(key) || !existsSync(resolved)) return;
+  const sid = getCurrentWindowsUserSid();
+  if (!sid) return;
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  const grantSuffix = isDirectory ? ":(OI)(CI)F" : ":F";
+  const result = spawnSync(
+    icacls,
+    [
+      resolved,
+      "/inheritance:r",
+      "/grant:r",
+      `*S-1-5-18${grantSuffix}`,
+      `*${sid}${grantSuffix}`,
+      "/c",
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 10_000 },
+  );
+  if (!result.error && result.status === 0) {
+    securedWindowsPaths.add(key);
+  }
+}
+
+export function ensurePrivateFilePermissions(file) {
+  const resolved = path.resolve(file);
+  if (!existsSync(resolved)) return;
+  assertSafePath(resolved);
+  restrictWindowsPathAcl(resolved, { isDirectory: false });
+}
+
 export function ensurePrivateDirectory(directory) {
   assertSafePath(directory);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   assertSafePath(directory);
+  restrictWindowsPathAcl(directory, { isDirectory: true });
 }
 
 export function writePrivateFile(file, content) {

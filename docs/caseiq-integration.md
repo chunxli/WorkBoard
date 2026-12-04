@@ -116,7 +116,7 @@ SupportIQ 认证独立于 WorkBoard 网站登录、GitHub Copilot 登录和 GitH
 
 - [原生 Session 准备逻辑](../src/lib/caseiq-integration.ts) 在宿主私有 runtime 根下创建稳定共享区，按 WorkBoard 用户、操作系统账号、主机和 CaseIQ 安装路径分组，不依赖单个 Work 或 SID 的生命周期，也不按每次源版本重新建组。
 - [OAuth 桥接逻辑](../scripts/native-shared-oauth.mjs) 从原启动器实际生成的 MCP 配置识别 SupportIQ 端点和认证配置，再以摘要区分 profile。不同端点或认证配置不混用；工具列表、超时或描述变化不新建认证身份。共享位置为 `shared-oauth/<owner-scope-hash>/<profile-hash>/`（同时关联 `mcp-oauth-config`、`entra-broker-accounts` 与 `entra-broker-cache`），不在网页暴露完整宿主路径。
-- 当 Windows 主机系统的 Windows Account Manager (WAM) 中已登录 `@techsupport.microsoft.com` TSE 账号时，[原生代理](../scripts/caseiq-native-delegate.mjs) 与普通 CLI 入口会自动将非专用登录（`authenticationOnly=false`）下的 HTTP SupportIQ 配置路由至本地 [Windows WAM TSE 桥接器](../scripts/supportiq-mcp-bridge.mjs)，按租户强锁定静默换取 TSE 令牌，从而使普通 CLI 保持公司租户 MCP 的默认 OneAuth 免登，并彻底避免后台其他客户端改写 Windows 凭据管理器共享槽位导致反复要求重登；专用 **Sign in to SupportIQ** 窗口仍保留原生 HTTP OAuth 流程以更新系统 WAM 缓存。
+- 当 Windows 主机系统的 Windows Account Manager (WAM) 中已登录专用 TSE 账号时，[原生代理](../scripts/caseiq-native-delegate.mjs) 与普通 CLI 入口会自动将非专用登录（`authenticationOnly=false`）下的受信任 HTTPS SupportIQ 配置路由至本地 [Windows WAM TSE 桥接器](../scripts/supportiq-mcp-bridge.mjs)，按租户强锁定静默换取 TSE 令牌，从而使普通 CLI 保持公司租户 MCP 的默认 OneAuth 免登，并彻底避免后台其他客户端改写 Windows 凭据管理器共享槽位导致反复要求重登；专用 **Sign in to SupportIQ** 窗口仍保留原生 HTTP OAuth 流程以更新系统 WAM 缓存。
 - 每次原启动器装配完准确的原生 Session 后，在真正调用 CLI 前重新接好 `mcp-oauth-config`（及可选 broker 缓存）链接。原启动器在 `Initializing CaseIQ` 阶段短暂重置链接不会触发误报弹窗，也不会使 Follow Up 退回私有缓存。只替换经过校验的会话链接，原有目标目录及其文件保持原地；不读取、复制、合并、迁移或删除令牌。只有正确的 owner/Work/home 和批准握手才可实际启动原生任务。
 - 与 CaseIQ 原生机制一样，整个 MCP OAuth 目录共享，因此该 profile 中其他 CaseIQ MCP 的 OAuth 认证也在共享范围内，不只是 SupportIQ。一个 profile 使用用户在原生流程中选择的 TSE 身份；切换账号或租户会影响该 profile 的其他会话，不支持将它当成同时使用多个账号的隔离区。不同 WorkBoard 用户不共享。
 

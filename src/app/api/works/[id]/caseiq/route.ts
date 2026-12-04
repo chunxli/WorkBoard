@@ -79,7 +79,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   });
   if (!work) return NextResponse.json({ error: "Work not found" }, { status: 404, headers });
   const status = await getCaseIqStatus();
-  const local = localTerminalAvailable(req.headers.get("host") ?? req.nextUrl.hostname) &&
+  const local =
+    localTerminalAvailable(
+      req.headers.get("host") ?? req.nextUrl.hostname,
+      process.env,
+      req.headers.get("x-forwarded-host"),
+    ) &&
     (!work.hostname || work.hostname === hostname());
   const lastSession = await lastCaseIqSession(work, userId, status, local);
   return NextResponse.json({
@@ -94,7 +99,13 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  if (!localTerminalAvailable(req.headers.get("host") ?? req.nextUrl.hostname)) {
+  if (
+    !localTerminalAvailable(
+      req.headers.get("host") ?? req.nextUrl.hostname,
+      process.env,
+      req.headers.get("x-forwarded-host"),
+    )
+  ) {
     return NextResponse.json({ error: "Native CaseIQ Terminal is only available on this Windows host." }, { status: 403 });
   }
   if (req.headers.get("origin") && req.headers.get("origin") !== req.nextUrl.origin) {

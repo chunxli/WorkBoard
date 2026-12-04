@@ -8,7 +8,10 @@ const mocks = vi.hoisted(() => ({
   root: "", send: vi.fn(), create: vi.fn(), resume: vi.fn(), insights: vi.fn(), skillDirectories: vi.fn(),
   listener: null as null | ((event: { type: string; data: { content?: string } }) => void),
 }));
-vi.mock("node:child_process", () => ({ execFileSync: () => "C:\\synthetic\\copilot.exe" }));
+vi.mock("node:child_process", async (original) => ({
+  ...await original<typeof import("node:child_process")>(),
+  execFileSync: () => "C:\\synthetic\\copilot.exe",
+}));
 vi.mock("@github/copilot-sdk", async (original) => ({
   ...await original<typeof import("@github/copilot-sdk")>(),
   RuntimeConnection: { forStdio: (options: object) => ({ ...options, kind: "stdio" }) },

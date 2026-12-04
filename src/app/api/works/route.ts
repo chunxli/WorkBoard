@@ -17,7 +17,10 @@ import { workDefaultsPayload } from "@/lib/execution-defaults";
 import { reconcileMissingWorkDirectories } from "@/lib/work-directory-reconciler";
 import { CaseIqIntegrationError } from "@/lib/caseiq-errors";
 import { getCaseIqInstallationPaths } from "@/lib/caseiq-installation";
-import { localTerminalAvailable } from "@/lib/local-terminal-policy";
+import {
+  localHostFilesystemAllowedForRequest,
+  localTerminalAllowedForRequest,
+} from "@/lib/local-terminal-policy";
 import { assertPairedInputDirectory, WorkPairError } from "@/lib/work-pair-directories";
 
 export async function GET(req: NextRequest) {
@@ -41,6 +44,12 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json(
+      { error: "Local host Work directories are only available on loopback" },
+      { status: 403 }
+    );
+  }
 
   const body = await req.json().catch(() => null);
   const defaults = await getUserExecutionDefaults(userId);
@@ -68,12 +77,15 @@ export async function POST(req: NextRequest) {
   const workId = randomUUID();
   let diskRecord: Awaited<ReturnType<typeof provisionWorkDirectory>> | null = null;
   try {
-    if (parsed.data.startMode === "paired") {
-      if (!localTerminalAvailable(req.headers.get("host") ?? req.nextUrl.host)) {
-        throw new WorkPairError("Paired Sessions require the local Windows Work Board.", 403);
+    if (parsed.data.startMode === "paired" || parsed.data.startMode === "multi") {
+      if (!localTerminalAllowedForRequest(req)) {
+        throw new WorkPairError("Multi-session Runs require the local Windows Work Board.", 403);
       }
-      const installation = await getCaseIqInstallationPaths();
-      await assertPairedInputDirectory(resolveWorkDirectory(parsed.data.directoryPath), path.dirname(installation.launcherPath), true);
+      const needsCaseIq = parsed.data.startMode === "paired" || parsed.data.requiresCaseIq !== false;
+      const installationRoot = needsCaseIq
+        ? path.dirname((await getCaseIqInstallationPaths()).launcherPath)
+        : null;
+      await assertPairedInputDirectory(resolveWorkDirectory(parsed.data.directoryPath), installationRoot, true);
     }
     const firstPosition = await prisma.work.aggregate({
       where: { userId, status: { not: "ARCHIVED" } },

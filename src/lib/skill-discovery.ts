@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { cp, lstat, readFile, readdir, readlink, rm, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { parse } from "yaml";
+import { isProtectedHostSecretPath } from "./native-runtime-paths";
 import { resolveWorkDirectory } from "./work-files";
 
 const PROJECT_SKILL_LOCATIONS = [".github/skills", ".agents/skills", ".claude/skills"];
@@ -149,6 +150,11 @@ export async function installSkillSnapshot(
   variantPath: string,
   skillName: string
 ): Promise<void> {
+  const source = resolveWorkDirectory(sourceDirectory);
+  const sourceInfo = await lstat(source);
+  if (!sourceInfo.isDirectory() || sourceInfo.isSymbolicLink()) {
+    throw new Error("Skill source must be an ordinary directory");
+  }
   const target = path.join(
     /* turbopackIgnore: true */ variantPath,
     ".github",
@@ -157,10 +163,15 @@ export async function installSkillSnapshot(
   );
   await mkdir(path.dirname(target), { recursive: true });
   await rm(target, { recursive: true, force: true });
-  await cp(resolveWorkDirectory(sourceDirectory), target, {
+  await cp(source, target, {
     recursive: true,
     force: false,
     errorOnExist: true,
     preserveTimestamps: true,
+    filter: async (candidatePath) => {
+      if (isProtectedHostSecretPath(candidatePath)) return false;
+      const entryInfo = await lstat(candidatePath).catch(() => null);
+      return Boolean(entryInfo && !entryInfo.isSymbolicLink());
+    },
   });
 }

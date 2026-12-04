@@ -1,6 +1,7 @@
+import type { Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
-import { isPrivateRuntimePath } from "@/lib/native-runtime-paths";
+import { isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
 const PAGE_SIZE = 200;
 const MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
@@ -37,7 +38,7 @@ async function resolveEntry(directoryPath: string, relativePath: string) {
     }
   }
   const resolved = await realpath(candidate);
-  if (isPrivateRuntimePath(resolved)) {
+  if (isProtectedHostSecretPath(resolved)) {
     throw new WorkDirectoryError("Private WorkBoard runtime data is not exposed in the file browser.", 403);
   }
   const relative = path.relative(root, resolved);
@@ -52,7 +53,7 @@ export async function listWorkDirectory(directoryPath: string, relativePath: str
   const { resolved, info } = await resolveEntry(directoryPath, relativePath);
   if (!info.isDirectory()) throw new WorkDirectoryError("The requested entry is not a folder.", 400);
   const entries = (await readdir(resolved, { withFileTypes: true })).filter((entry) =>
-    !isPrivateRuntimePath(path.join(resolved, entry.name))).map((entry) => {
+    !isProtectedHostSecretPath(path.join(resolved, entry.name))).map((entry) => {
     const kind = /[\u0000-\u001f\u007f\\:]/.test(entry.name) || entry.isSymbolicLink()
       ? "unsupported" : entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "unsupported";
     return {
@@ -80,8 +81,7 @@ const TEXT_EXTENSIONS = new Set([
   ".rs", ".java", ".cs", ".cpp", ".c", ".h", ".ini", ".toml", ".env", ".gitignore", ".patch",
 ]);
 
-export async function previewWorkFile(directoryPath: string, relativePath: string) {
-  const { resolved, info } = await resolveEntry(directoryPath, relativePath);
+async function readSandboxedFileResponse(resolved: string, info: Stats) {
   if (!info.isFile()) throw new WorkDirectoryError("Only ordinary files can be opened.", 400);
   const file = await open(resolved, "r");
   try {
@@ -121,6 +121,72 @@ export async function previewWorkFile(directoryPath: string, relativePath: strin
   } finally {
     await file.close();
   }
+}
+
+export async function previewWorkFile(directoryPath: string, relativePath: string) {
+  const { resolved, info } = await resolveEntry(directoryPath, relativePath);
+  return readSandboxedFileResponse(resolved, info);
+}
+
+export async function previewSessionArtifactFile(sessionFilesDirectory: string, relativePath: string) {
+  const segments = safeSegments(relativePath);
+  if (segments.length === 0) {
+    throw new WorkDirectoryError("Only ordinary files can be opened.", 400);
+  }
+  const filesDirResolved = path.resolve(/* turbopackIgnore: true */ sessionFilesDirectory);
+  const sessionDir = path.dirname(filesDirResolved);
+  const sessionStateDir = path.dirname(sessionDir);
+  for (const dir of [sessionStateDir, sessionDir, filesDirResolved]) {
+    const dirInfo = await lstat(/* turbopackIgnore: true */ dir);
+    if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
+      throw new WorkDirectoryError("Symbolic links and redirected folders are not exposed.", 403);
+    }
+  }
+  const root = await realpath(/* turbopackIgnore: true */ filesDirResolved);
+  let candidate = root;
+  for (const segment of segments) {
+    candidate = path.join(candidate, segment);
+    if ((await lstat(/* turbopackIgnore: true */ candidate)).isSymbolicLink()) {
+      throw new WorkDirectoryError("Symbolic links and redirected folders are not exposed.", 403);
+    }
+  }
+  const resolved = await realpath(/* turbopackIgnore: true */ candidate);
+  const relative = path.relative(root, resolved);
+  if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new WorkDirectoryError("The requested entry is outside this Session's files directory.", 403);
+  }
+  return readSandboxedFileResponse(resolved, await lstat(/* turbopackIgnore: true */ resolved));
+}
+
+export async function resolveRelativePathWithinRoot(
+  rootDirectory: string,
+  targetPath: string,
+): Promise<string | null> {
+  if (!targetPath || targetPath.startsWith("\\\\") || targetPath.startsWith("//") || /[\u0000-\u001f\u007f]/.test(targetPath)) {
+    return null;
+  }
+  const normalizedTarget = path.resolve(targetPath);
+  const candidates = [path.resolve(rootDirectory)];
+  try {
+    const realRoot = await realpath(rootDirectory);
+    if (!candidates.includes(realRoot)) candidates.push(realRoot);
+  } catch {
+    // Keep lexical candidate if root cannot be resolved yet.
+  }
+
+  for (const rootCandidate of candidates) {
+    const relative = path.relative(rootCandidate, normalizedTarget);
+    if (
+      relative &&
+      relative !== "." &&
+      relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative)
+    ) {
+      return relative.split(path.sep).join("/");
+    }
+  }
+  return null;
 }
 
 function unquoteGitPath(raw: string): string {

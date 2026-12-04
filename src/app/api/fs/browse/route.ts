@@ -2,6 +2,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { readdir, access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
+import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
+import { getSessionUserId } from "@/lib/session";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 
@@ -31,17 +34,43 @@ async function listRoots(): Promise<{ name: string; path: string }[]> {
  * arbitrary git URLs, so exposing a read-only directory listing isn't a new privilege boundary.
  */
 export async function GET(req: NextRequest) {
+  const userId = await getSessionUserId();
+  if (!userId) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers });
+  }
+  if (!localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json(
+      { error: "Local directory browsing is only available on loopback" },
+      { status: 403, headers },
+    );
+  }
+
   const includeFiles = req.nextUrl.searchParams.get("includeFiles");
   if (includeFiles !== null && includeFiles !== "1") {
     return NextResponse.json({ error: "Invalid directory listing option" }, { status: 400, headers });
   }
   const requested = req.nextUrl.searchParams.get("path");
+  if (requested && (isDisallowedUncPath(requested) || /[\u0000\r\n]/.test(requested))) {
+    return NextResponse.json(
+      { error: "UNC network paths are disabled by default" },
+      { status: 400, headers },
+    );
+  }
   const roots = await listRoots();
-  const current = requested ? path.resolve(requested) : os.homedir();
+  const current = requested ? path.resolve(/* turbopackIgnore: true */ requested) : os.homedir();
+  if (isProtectedHostSecretPath(current)) {
+    return NextResponse.json(
+      { error: "Protected host secret directory cannot be browsed", current, roots },
+      { status: 403, headers },
+    );
+  }
 
   try {
     const names = await readdir(current, { withFileTypes: true });
-    const entries = names
+    const visibleNames = names.filter(
+      (entry) => !isProtectedHostSecretPath(path.join(current, entry.name)),
+    );
+    const entries = visibleNames
       .filter((d) => d.isDirectory())
       .map((d) => ({ name: d.name, path: path.join(current, d.name) }))
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -52,7 +81,7 @@ export async function GET(req: NextRequest) {
       entries,
       roots,
       ...(includeFiles === "1" ? {
-        items: names.map((entry) => ({
+        items: visibleNames.map((entry) => ({
           name: entry.name,
           path: path.join(current, entry.name),
           kind: entry.isSymbolicLink() ? "reference" : entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "reference",

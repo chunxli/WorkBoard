@@ -15,7 +15,7 @@ import { nextHostnameArgs, resolveRuntimeAuthMode } from "./auth-mode.mjs";
 import { protectRuntimeTraces } from "./protect-runtime-traces.mjs";
 import { resolveNextDistDir } from "./next-output.mjs";
 import {
-  assertSafePath, createAutostartManager, ensurePrivateDirectory,
+  assertSafePath, createAutostartManager, ensurePrivateDirectory, ensurePrivateFilePermissions,
   isPositivePid, isProcessAlive, loadRuntimeEnvironment, readOptionalText,
   resolveAutostartEnabled, withLifecycleLock, writePrivateFile,
 } from "./autostart.mjs";
@@ -285,6 +285,9 @@ export async function runBackground(action, options = {}) {
     const tracing = await protectRuntimeTraces(root, environment);
     output.log(`[Work Board] Checked ${tracing.traces} deployment traces; removed ${tracing.removedPrivateReferences} host-private references.`);
     ensurePrivateDirectory(dataDir);
+    for (const secretFile of [".env", "dev.db", "dev.db-wal", "dev.db-shm"]) {
+      ensurePrivateFilePermissions(path.join(root, secretFile));
+    }
     assertSafePath(stdoutLog);
     assertSafePath(stderrLog);
     const stdout = openSync(stdoutLog, "a", 0o600);

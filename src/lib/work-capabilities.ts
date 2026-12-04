@@ -13,7 +13,8 @@ import {
 import { readCompatibleCopilotSessionEvents } from "@/lib/copilot-session-compat";
 import { getCaseIqStateRoot, pathIsWithin } from "@/lib/native-runtime-paths";
 import { nativeSessionBindingHome, readNativeSessionBindingSync } from "@/lib/native-session-bindings";
-import { pairedWorkspacePath } from "@/lib/work-pair-directories";
+import { workSessionSlotWorkspacePath } from "@/lib/work-pair-directories";
+import { resolveWorkSessionSlots, type WorkSessionSlotLike } from "@/lib/work-session-pair";
 import { resolveWorkDirectory } from "@/lib/work-files";
 import type {
   AvailableMcpItem,
@@ -33,8 +34,6 @@ const PROJECT_SKILL_LOCATIONS = [
 const SKILL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PACK_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,99}$/i;
 const SUPPORT_IQ_NAME_PATTERN = /^support[-_]?iq$/i;
-const SUPPORT_IQ_HOST_PATTERN = /^https?:\/\/api\.support\.microsoft\.com(?:\/|$)/i;
-const SUPPORT_IQ_PATH_PATTERN = /\/supportiq(?:\/|\?|$)/i;
 const MAX_CONFIG_FILE_BYTES = 1024 * 1024;
 const MAX_SKILL_FILE_BYTES = 128 * 1024;
 
@@ -48,6 +47,7 @@ export interface InspectWorkCapabilitiesInput {
     cliSessionId: string;
     caseIqSessionId: string;
   } | null;
+  sessionSlots?: readonly WorkSessionSlotLike[] | null;
   runs: {
     id: string;
     engine: string | null;
@@ -118,11 +118,6 @@ export function sanitizeMcpUrl(rawUrl: string): string {
   }
 }
 
-function isSupportIqUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  return Boolean(trimmed) && (SUPPORT_IQ_HOST_PATTERN.test(trimmed) || SUPPORT_IQ_PATH_PATTERN.test(trimmed));
-}
-
 function isSafeDisplayArg(arg: string): boolean {
   const trimmed = arg.trim();
   if (!trimmed || trimmed.startsWith("-") || trimmed.includes("=")) return false;
@@ -137,13 +132,16 @@ export function summarizeStdioCommand(
 ): { transport: McpTransportKind; transportLabel: string; targetSummary: string } {
   const joinedArgs = args.join(" ");
   if (/supportiq-mcp-bridge\.mjs/i.test(joinedArgs) || /supportiq-mcp-bridge\.mjs/i.test(command)) {
-    const customUrl = typeof env?.SUPPORTIQ_MCP_URL === "string" && env.SUPPORTIQ_MCP_URL.trim()
-      ? sanitizeMcpUrl(env.SUPPORTIQ_MCP_URL)
-      : "https://api.support.microsoft.com/supportiq/mcp";
+    const configuredUrl =
+      typeof env?.SUPPORTIQ_MCP_URL === "string" && env.SUPPORTIQ_MCP_URL.trim()
+        ? sanitizeMcpUrl(env.SUPPORTIQ_MCP_URL)
+        : typeof process.env.SUPPORTIQ_MCP_URL === "string" && process.env.SUPPORTIQ_MCP_URL.trim()
+          ? sanitizeMcpUrl(process.env.SUPPORTIQ_MCP_URL)
+          : "SupportIQ endpoint";
     return {
       transport: "wam-bridge",
       transportLabel: "Windows WAM TSE Bridge",
-      targetSummary: `${customUrl} (via supportiq-mcp-bridge.mjs)`,
+      targetSummary: `${configuredUrl} (via supportiq-mcp-bridge.mjs)`,
     };
   }
   const executable = path.basename(command.trim()) || "stdio";
@@ -281,8 +279,9 @@ async function scanSkillCollection(options: {
   } catch {
     return [];
   }
+  const allowSymlinks = options.source !== "project";
   const sorted = entries
-    .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && !entry.name.startsWith(".") && !entry.name.startsWith("_"))
+    .filter((entry) => (entry.isDirectory() || (allowSymlinks && entry.isSymbolicLink())) && !entry.name.startsWith(".") && !entry.name.startsWith("_"))
     .sort((left, right) => left.name.localeCompare(right.name));
 
   const discovered = await Promise.all(
@@ -470,12 +469,13 @@ function parseMcpServerRecord(options: {
     targetSummary = summary.targetSummary;
   } else if (url) {
     const cleanUrl = sanitizeMcpUrl(url);
-    const isSupportIq = SUPPORT_IQ_NAME_PATTERN.test(name) || isSupportIqUrl(url);
-    if (platform === "win32" && enabled && isSupportIq && scope === "COPILOT") {
+    const isHttpsSupportIq = SUPPORT_IQ_NAME_PATTERN.test(name) && /^https:\/\//i.test(url);
+    const fromUserPersonalConfig = sourceLabel.startsWith("Personal (");
+    if (platform === "win32" && enabled && isHttpsSupportIq && scope === "COPILOT" && fromUserPersonalConfig) {
       transport = "wam-bridge";
       transportLabel = "Windows WAM TSE Bridge";
       targetSummary = `${cleanUrl} (routed via supportiq-mcp-bridge.mjs)`;
-    } else if (platform === "win32" && enabled && isSupportIq && scope === "CASEIQ") {
+    } else if (platform === "win32" && enabled && isHttpsSupportIq && scope === "CASEIQ" && !sourceLabel.startsWith("Workspace (")) {
       transport = "wam-bridge";
       transportLabel = "HTTP / WAM TSE Bridge";
       targetSummary = `${cleanUrl} (WAM TSE Bridge on task runs)`;
@@ -648,23 +648,25 @@ export async function inspectWorkCapabilities(
   const localHost = options.localHostname ?? os.hostname();
   const platform = options.platform ?? process.platform;
   const env = options.environment ?? process.env;
-  const pair = input.sessionPair;
+  const sessionSlots = resolveWorkSessionSlots(input);
   const hasCaseIqHistory = input.runs.some(
     (run) => run.providerId === "caseiq" || run.engine === "CASEIQ",
   );
+  const hasCaseIqSlot = Boolean(sessionSlots?.some((slot) => slot.engine === "CASEIQ"));
   const hasCaseIqMcpConfigTab = Boolean(
-    pair || input.defaultEngine === "CASEIQ" || hasCaseIqHistory,
+    hasCaseIqSlot || input.defaultEngine === "CASEIQ" || hasCaseIqHistory,
   );
 
   const latestRun = input.runs[0] ?? null;
-  const activeEngine = pair
+  const activeEngine = sessionSlots
     ? null
     : latestRun?.engine ?? input.defaultEngine;
-  const activeScopes: WorkCapabilitiesResponse["activeScopes"] = pair
-    ? [
-        { scope: "COPILOT", label: "Copilot CLI", sessionId: pair.cliSessionId },
-        { scope: "CASEIQ", label: "CaseIQ", sessionId: pair.caseIqSessionId },
-      ]
+  const activeScopes: WorkCapabilitiesResponse["activeScopes"] = sessionSlots
+    ? sessionSlots.map((slot) => ({
+        scope: slot.engine === "CASEIQ" ? ("CASEIQ" as const) : ("COPILOT" as const),
+        label: slot.label,
+        sessionId: slot.sessionId,
+      }))
     : activeEngine === "CASEIQ"
       ? [
           {
@@ -691,7 +693,7 @@ export async function inspectWorkCapabilities(
       workId: input.workId,
       availableOnHost: false,
       unavailableReason: `This Work belongs to host "${input.workHostname}". Available local Skills and MCP servers can only be inspected on its owning host.`,
-      paired: Boolean(pair),
+      paired: Boolean(sessionSlots),
       activeScopes,
       hasCaseIqMcpConfigTab,
       skills: [],
@@ -709,7 +711,7 @@ export async function inspectWorkCapabilities(
       availableOnHost: false,
       unavailableReason:
         error instanceof Error ? error.message : "Work directory could not be resolved.",
-      paired: Boolean(pair),
+      paired: Boolean(sessionSlots),
       activeScopes,
       hasCaseIqMcpConfigTab,
       skills: [],
@@ -727,9 +729,14 @@ export async function inspectWorkCapabilities(
   const includeCaseIq = activeScopes.some((item) => item.scope === "CASEIQ");
 
   const copilotWorkspaceDirs = [workRoot];
-  if (pair) {
-    const cliLaneDir = pairedWorkspacePath(workRoot, pair, "CLI");
-    if (cliLaneDir !== workRoot) copilotWorkspaceDirs.push(cliLaneDir);
+  if (sessionSlots) {
+    for (const slot of sessionSlots) {
+      if (slot.engine !== "CLI") continue;
+      const cliLaneDir = workSessionSlotWorkspacePath(workRoot, slot);
+      if (cliLaneDir !== workRoot && !copilotWorkspaceDirs.includes(cliLaneDir)) {
+        copilotWorkspaceDirs.push(cliLaneDir);
+      }
+    }
   }
 
   const copilotSettings = await collectCopilotSettings(copilotHome, copilotWorkspaceDirs);
@@ -827,9 +834,14 @@ export async function inspectWorkCapabilities(
 
   if (includeCaseIq) {
     const caseIqWorkspaceDirs = [workRoot];
-    if (pair) {
-      const caseIqLaneDir = pairedWorkspacePath(workRoot, pair, "CASEIQ");
-      if (caseIqLaneDir !== workRoot) caseIqWorkspaceDirs.push(caseIqLaneDir);
+    if (sessionSlots) {
+      for (const slot of sessionSlots) {
+        if (slot.engine !== "CASEIQ") continue;
+        const caseIqLaneDir = workSessionSlotWorkspacePath(workRoot, slot);
+        if (caseIqLaneDir !== workRoot && !caseIqWorkspaceDirs.includes(caseIqLaneDir)) {
+          caseIqWorkspaceDirs.push(caseIqLaneDir);
+        }
+      }
     }
 
     for (const dir of caseIqWorkspaceDirs) {
@@ -849,7 +861,7 @@ export async function inspectWorkCapabilities(
 
     const caseIqSessionId =
       activeScopes.find((item) => item.scope === "CASEIQ")?.sessionId ??
-      pair?.caseIqSessionId ??
+      sessionSlots?.find((slot) => slot.engine === "CASEIQ")?.sessionId ??
       null;
 
     let caseIqRoot: string | null = null;
@@ -1049,7 +1061,7 @@ export async function inspectWorkCapabilities(
     workId: input.workId,
     availableOnHost: true,
     unavailableReason: null,
-    paired: Boolean(pair),
+    paired: Boolean(sessionSlots),
     activeScopes,
     hasCaseIqMcpConfigTab,
     skills: mergeSkills(rawSkills),

@@ -12,7 +12,13 @@ export async function POST(
 ) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  if (!localTerminalAvailable(req.headers.get("host") ?? req.nextUrl.hostname)) {
+  if (
+    !localTerminalAvailable(
+      req.headers.get("host") ?? req.nextUrl.hostname,
+      process.env,
+      req.headers.get("x-forwarded-host"),
+    )
+  ) {
     return NextResponse.json(
       { error: "Local terminal launch is only available from this Windows host" },
       { status: 403 }

@@ -45,6 +45,7 @@ vi.mock("@/lib/terminal-resume", () => ({
 }));
 vi.mock("@/lib/copilot-session-compat", () => ({ copilotSessionExists: async () => true }));
 vi.mock("@/lib/run-artifacts", () => ({
+  assertSafeRunFilePath: async (file: string) => file,
   readRunLogTail: async () => "Synthetic output",
   readRunDiffPreview: async () => "",
 }));

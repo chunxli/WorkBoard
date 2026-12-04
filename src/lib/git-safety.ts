@@ -2,16 +2,27 @@ import { spawn } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 import { resolveRepoWorkdir } from "@/lib/repo-workdir";
 import type { Repo } from "@/generated/prisma/client";
+
+export { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 
 function runGit(
   args: string[],
   cwd: string,
-  env?: NodeJS.ProcessEnv
+  envOverrides?: Record<string, string | undefined>
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", args, { cwd, env, windowsHide: true });
+    const child = spawn(
+      resolveGitExecutable(),
+      ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`, ...args],
+      {
+        cwd,
+        env: buildMinimalGitEnvironment(envOverrides),
+        windowsHide: true,
+      },
+    );
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d.toString()));
@@ -24,7 +35,7 @@ function runGit(
 /** Creates and checks out a fresh branch off the given base ref (the repo's default branch) so a run never edits it directly. */
 export async function createSafeBranch(repoPath: string, runId: string, baseRef: string): Promise<string> {
   const branchName = `codeboard/run-${runId}`;
-  const result = await runGit(["checkout", "-b", branchName, baseRef], repoPath);
+  const result = await runGit(["checkout", "-b", branchName, baseRef, "--"], repoPath);
   if (result.code !== 0) {
     throw new Error(`Failed to create branch ${branchName}: ${result.stderr}`);
   }
@@ -33,7 +44,8 @@ export async function createSafeBranch(repoPath: string, runId: string, baseRef:
 
 /** Commit SHA that `ref` currently points to in the given working tree, or null if it can't be resolved. */
 export async function getHeadCommit(repoPath: string, ref = "HEAD"): Promise<string | null> {
-  const result = await runGit(["rev-parse", ref], repoPath);
+  if (!ref || ref.startsWith("-") || /[\u0000\r\n]/.test(ref)) return null;
+  const result = await runGit(["rev-parse", "--verify", `${ref}^{commit}`], repoPath);
   return result.code === 0 ? result.stdout.trim() : null;
 }
 
@@ -43,19 +55,19 @@ export async function getHeadCommit(repoPath: string, ref = "HEAD"): Promise<str
  * run is concurrently checked out to something else in the same shared workdir.
  */
 export async function getBranchDiff(repoPath: string, fromRef: string, toRef: string): Promise<string> {
-  const result = await runGit(["diff", fromRef, toRef], repoPath);
+  const result = await runGit(["diff", "--no-ext-diff", "--no-textconv", fromRef, toRef, "--"], repoPath);
   return result.stdout;
 }
 
 /** Captures committed, staged, unstaged, and untracked changes relative to a base commit. */
 export async function getWorktreeDiff(repoPath: string, baseRef: string | null): Promise<string> {
   if (!(await isGitRepo(repoPath))) return "";
-  const tracked = await runGit(["diff", "--binary", baseRef ?? "HEAD"], repoPath);
+  const tracked = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--binary", baseRef ?? "HEAD", "--"], repoPath);
   const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "-z"], repoPath);
   const sections = [tracked.stdout];
 
   for (const relativePath of untracked.stdout.split("\0").filter(Boolean)) {
-    const patch = await runGit(["diff", "--no-index", "--binary", "--", "/dev/null", relativePath], repoPath);
+    const patch = await runGit(["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--", "/dev/null", relativePath], repoPath);
     if (patch.stdout) sections.push(patch.stdout);
   }
 
@@ -68,7 +80,7 @@ export async function captureWorktreeTree(repoPath: string): Promise<string | nu
   const temporaryDirectory = path.join(repoPath, ".workboard", "tmp");
   await mkdir(temporaryDirectory, { recursive: true });
   const temporaryIndex = path.join(temporaryDirectory, `git-index-${randomUUID()}`);
-  const env = { ...process.env, GIT_INDEX_FILE: temporaryIndex };
+  const env = { GIT_INDEX_FILE: temporaryIndex };
 
   try {
     const empty = await runGit(["read-tree", "--empty"], repoPath, env);
@@ -93,7 +105,7 @@ export async function getWorktreeSnapshotDiff(
   afterTree: string | null
 ): Promise<string> {
   if (!beforeTree || !afterTree) return "";
-  const result = await runGit(["diff", "--binary", beforeTree, afterTree], repoPath);
+  const result = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--binary", beforeTree, afterTree, "--"], repoPath);
   if (result.code !== 0) throw new Error(result.stderr || "Failed to compare Git snapshots");
   return result.stdout;
 }
@@ -132,6 +144,10 @@ export async function getRemoteUrl(repoPath: string): Promise<string | null> {
 }
 
 export async function isGitRepo(repoPath: string): Promise<boolean> {
-  const result = await runGit(["rev-parse", "--is-inside-work-tree"], repoPath);
-  return result.code === 0;
+  try {
+    const result = await runGit(["rev-parse", "--is-inside-work-tree"], repoPath);
+    return result.code === 0;
+  } catch {
+    return false;
+  }
 }

@@ -4,9 +4,15 @@ import path from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ readdir: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  readdir: vi.fn(),
+  getSessionUserId: vi.fn<() => Promise<string | null>>(async () => "user-1"),
+}));
 vi.mock("node:fs/promises", async (original) => ({
   ...await original<typeof import("node:fs/promises")>(), readdir: mocks.readdir,
+}));
+vi.mock("@/lib/session", () => ({
+  getSessionUserId: mocks.getSessionUserId,
 }));
 import { GET } from "./route";
 
@@ -81,5 +87,13 @@ describe("optional immediate file metadata for the directory browser", () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: "Permission denied", current: directory });
     expect(await readdir(empty)).toEqual([]);
+  });
+
+  it("requires authentication and rejects UNC paths and protected host directories", async () => {
+    mocks.getSessionUserId.mockResolvedValueOnce(null);
+    expect((await list("1")).status).toBe(401);
+
+    expect((await list("1", "\\\\attacker.example\\share")).status).toBe(400);
+    expect((await list("1", path.join(process.cwd(), "data"))).status).toBe(403);
   });
 });

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { hostname } from "node:os";
 import { prisma } from "@/lib/prisma";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { createRepoSchema } from "@/lib/validation";
 import { getSessionUserId } from "@/lib/session";
 
@@ -20,6 +21,12 @@ export async function POST(req: NextRequest) {
   const parsed = createRepoSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+  }
+  if (parsed.data.sourceType === "LOCAL_PATH" && !localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json(
+      { error: "Local filesystem repositories are only available on loopback" },
+      { status: 403 }
+    );
   }
 
   try {

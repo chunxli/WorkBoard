@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { prisma } from "@/lib/prisma";
@@ -10,6 +10,7 @@ import {
   resolveSupportIqCliBridgeArgs,
 } from "@/lib/copilot-entra";
 import { buildCopilotEnvironment } from "@/lib/copilot-runner";
+import { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
 import {
   assertCopilotSessionNotInUse,
   copilotSessionHasHistory,
@@ -38,6 +39,8 @@ import {
   isRunSourceBaselineReady,
 } from "@/lib/run-source-snapshot";
 import { getRepoWorkdirPath } from "@/lib/repo-workdir";
+import { escapeWindowsTerminalArg } from "@/lib/native-runtime-paths";
+import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { hashWorkContent, readWorkPrompt } from "@/lib/work-files";
 import { readInitialWorkAttachments } from "@/lib/work-attachments";
 import { RunStartInProgressError, withRunStartLock } from "@/lib/run-start-lock";
@@ -67,7 +70,7 @@ import {
   writePairedWorkspaceInstructions,
   type PairWorkspaceWork,
 } from "@/lib/work-pair-directories";
-import { pairedWorkLane } from "@/lib/work-session-pair";
+import { findWorkSessionSlotBySessionId, resolveWorkSessionSlots } from "@/lib/work-session-pair";
 
 export class TerminalResumeInProgressError extends Error {
   constructor() {
@@ -154,14 +157,29 @@ export function buildNewTerminalSessionArgs(
   if (options.model) args.push("--model", options.model);
   if (options.contextTier) args.push("--context", options.contextTier);
   if (options.reasoningEffort) args.push("--effort", options.reasoningEffort);
-  args.push("--secret-env-vars", "GH_TOKEN,GITHUB_TOKEN");
+  args.push("--secret-env-vars", "GH_TOKEN,GITHUB_TOKEN,COPILOT_GITHUB_TOKEN");
   return args;
 }
 
+function tryResolveNativeCopilotExecutable(): string | null {
+  try {
+    const resolved = resolveCopilotCliExecutable();
+    return /\.(exe|com)$/i.test(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
 export function spawnDetached(executable: string, args: string[], cwd: string, environment: Partial<NodeJS.ProcessEnv> = {}): Promise<number | null> {
+  // Never spawn an unqualified binary (such as "wt.exe") with an untrusted repo/Work cwd on Windows,
+  // where libuv searches options.cwd ahead of PATH. Windows Terminal receives its tab directory via --startingDirectory.
+  const safeLauncherCwd =
+    process.platform === "win32" && !path.isAbsolute(executable)
+      ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")
+      : cwd || homedir();
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, {
-      cwd,
+      cwd: safeLauncherCwd,
       detached: true,
       env: { ...buildCopilotEnvironment(), ...environment },
       stdio: "ignore",
@@ -193,7 +211,12 @@ export async function launchTerminalResume(parentRunId: string): Promise<{
     where: { id: parentRunId },
     select: {
       copilotSessionId: true, workId: true, taskId: true, status: true, trigger: true, providerId: true,
-      work: { select: { sessionPair: { select: { cliSessionId: true, caseIqSessionId: true } } } },
+      work: {
+        select: {
+          sessionPair: { select: { cliSessionId: true, caseIqSessionId: true } },
+          sessionSlots: { orderBy: { position: "asc" } },
+        },
+      },
     },
   });
   if (!candidate.copilotSessionId) {
@@ -202,11 +225,11 @@ export async function launchTerminalResume(parentRunId: string): Promise<{
   if (candidate.status === "RUNNING" && isTerminalRunTrigger(candidate.trigger)) {
     await reconcileTerminalRun(parentRunId, new Date(), { settleStopped: true });
   }
-  const pairedLane = candidate.work?.sessionPair
-    ? pairedWorkLane(candidate.work.sessionPair, candidate.copilotSessionId)
+  const matchedSlot = candidate.work
+    ? findWorkSessionSlotBySessionId(candidate.work, candidate.copilotSessionId)
     : null;
-  const ownerKey = pairedLane
-    ? `paired:${candidate.workId}:${pairedLane}`
+  const ownerKey = matchedSlot
+    ? `paired:${candidate.workId}:${matchedSlot.slotKey}`
     : candidate.workId
       ? `work:${candidate.workId}`
       : `task:${candidate.taskId}`;
@@ -214,7 +237,7 @@ export async function launchTerminalResume(parentRunId: string): Promise<{
     return await withRunStartLock(
       [ownerKey, `session:${candidate.copilotSessionId}`],
       () => launchTerminalResumeUnlocked(parentRunId),
-      { checkWorkAuthentication: !pairedLane || pairedLane === "CASEIQ" }
+      { checkWorkAuthentication: !matchedSlot || matchedSlot.engine === "CASEIQ" }
     );
   } catch (error) {
     if (error instanceof RunStartInProgressError) {
@@ -230,7 +253,10 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
 }> {
   const parentRun = await prisma.run.findUniqueOrThrow({
     where: { id: parentRunId },
-    include: { work: { include: { sessionPair: true } }, task: { include: { repo: true } } },
+    include: {
+      work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+      task: { include: { repo: true } },
+    },
   });
   if (parentRun.providerId && parentRun.providerId !== CASEIQ_PROVIDER_ID) {
     throw new TerminalStartError("This runtime does not have a supported native Terminal adapter.");
@@ -260,7 +286,7 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
 
   const work = parentRun.work;
   const task = parentRun.task;
-  const pair = work?.sessionPair ?? null;
+  const pair = resolveWorkSessionSlots(work);
   let pairedArtifactRoot: string | null = null;
   if (pair && work) {
     try {
@@ -276,7 +302,7 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
           status: { in: ["PENDING", "RUNNING"] },
           OR: [
             { copilotSessionId: parentRun.copilotSessionId },
-            { workId: parentRun.workId, copilotSessionId: { notIn: [pair.cliSessionId, pair.caseIqSessionId] } },
+            { workId: parentRun.workId, copilotSessionId: { notIn: pair.map((slot) => slot.sessionId) } },
           ],
         }
       : {
@@ -433,19 +459,21 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
     const launchEnvironmentOverrides = cliEnvironment
       ? buildTerminalLaunchEnvironmentOverrides(cliEnvironment)
       : undefined;
+    const nativeExecutable = !caseIqSpec ? tryResolveNativeCopilotExecutable() : null;
     if (caseIq) await ensurePrivateRuntimeDirectory(path.dirname(launchFile));
-    await mkdir(path.dirname(launchFile), { recursive: true });
+    await mkdir(path.dirname(launchFile), { recursive: true, mode: 0o700 });
     await writeFile(
       launchFile,
       JSON.stringify({
         sessionId: parentRun.copilotSessionId,
         workingDirectory: executionPath,
+        ...(nativeExecutable ? { nativeExecutable } : {}),
         ...(pairedWorkspace && !caseIqSpec ? { sharedInputDirectory: pairedWorkspace.inputDirectory } : {}),
         ...(cliBridgeArgs.length > 0 ? { extraArgs: cliBridgeArgs } : {}),
         ...(launchEnvironmentOverrides ? { environment: launchEnvironmentOverrides } : {}),
         ...(caseIqSpec ? { providerId: CASEIQ_PROVIDER_ID, caseIqRequestFile: caseIqSpec.requestFile } : {}),
       }),
-      { encoding: "utf8", flag: "wx" }
+      { encoding: "utf8", flag: "wx", mode: 0o600 }
     );
     const launcherPid = await spawnDetached(
       "wt.exe",
@@ -454,16 +482,16 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
         "new",
         "new-tab",
         "--startingDirectory",
-        executionPath,
+        escapeWindowsTerminalArg(executionPath),
         "--title",
-        `${caseIq ? "CaseIQ" : "Work Board"} ${runId.slice(0, 8)}`,
-        caseIqSpec?.powerShellExecutable ?? "powershell.exe",
+        escapeWindowsTerminalArg(`${caseIq ? "CaseIQ" : "Work Board"} ${runId.slice(0, 8)}`),
+        escapeWindowsTerminalArg(caseIqSpec?.powerShellExecutable ?? "powershell.exe"),
         "-NoLogo",
         "-NoProfile",
         ...(caseIq ? [] : ["-ExecutionPolicy", "Bypass"]),
         "-File",
-        caseIqSpec?.script ?? launcherScript,
-        ...(caseIqSpec?.arguments ?? ["-LaunchFile", launchFile]),
+        escapeWindowsTerminalArg(caseIqSpec?.script ?? launcherScript),
+        ...(caseIqSpec?.arguments ?? ["-LaunchFile", launchFile]).map(escapeWindowsTerminalArg),
       ],
       executionPath,
       caseIqSpec
@@ -508,23 +536,36 @@ export async function isTerminalResumeReady(run: {
   copilotSessionId?: string | null;
   engine?: string | null;
   providerId?: string | null;
-  work: { directoryPath: string; sessionPair?: PairWorkspaceWork["sessionPair"] | object | null } | null;
+  work: {
+    directoryPath: string;
+    sessionPair?: PairWorkspaceWork["sessionPair"] | object | null;
+    sessionSlots?: PairWorkspaceWork["sessionSlots"];
+  } | null;
 }): Promise<boolean> {
   if (run.status === "PENDING" || run.status === "RUNNING") return false;
   let workArtifactRoot: string | null = null;
   if (!run.taskId && run.work) {
-    if (run.work.sessionPair) {
-      if (
-        !("cliSessionId" in run.work.sessionPair) ||
-        !("caseIqSessionId" in run.work.sessionPair) ||
-        !run.copilotSessionId ||
-        !run.executionPath
-      ) {
+    const validPair =
+      run.work.sessionPair &&
+      "cliSessionId" in run.work.sessionPair &&
+      "caseIqSessionId" in run.work.sessionPair
+        ? run.work.sessionPair
+        : null;
+    const hasGroup = Boolean(validPair || (run.work.sessionSlots && run.work.sessionSlots.length > 0));
+    if (run.work.sessionPair && !validPair) {
+      return false;
+    }
+    if (hasGroup) {
+      if (!run.copilotSessionId || !run.executionPath) {
         return false;
       }
       try {
         workArtifactRoot = await verifyPairedRunDirectory(
-          { directoryPath: run.work.directoryPath, sessionPair: run.work.sessionPair },
+          {
+            directoryPath: run.work.directoryPath,
+            sessionPair: validPair,
+            sessionSlots: run.work.sessionSlots ?? null,
+          },
           {
             id: run.id,
             copilotSessionId: run.copilotSessionId,
@@ -577,13 +618,16 @@ async function finalizeTerminalRun(
   return serializeRunFinalization(runId, async () => {
     const run = await prisma.run.findUnique({
       where: { id: runId },
-      include: { work: { include: { sessionPair: true } }, task: { include: { repo: true } } },
+      include: {
+        work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+        task: { include: { repo: true } },
+      },
     });
     if (!run || !isTerminalRunTrigger(run.trigger)) return false;
     if (run.status !== "RUNNING") return false;
 
     const workRoot = run.work
-      ? run.work.sessionPair
+      ? resolveWorkSessionSlots(run.work)
         ? await verifyPairedRunDirectory(run.work, run).catch(() => null)
         : run.work.directoryPath
       : null;
@@ -712,7 +756,11 @@ export async function reconcileTerminalRun(
 ): Promise<void> {
   const run = await prisma.run.findUniqueOrThrow({
     where: { id: runId },
-    include: { work: { include: { sessionPair: true } }, task: { include: { repo: true } }, resumedRuns: { select: { id: true }, take: 1 } },
+    include: {
+      work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+      task: { include: { repo: true } },
+      resumedRuns: { select: { id: true }, take: 1 },
+    },
   });
   if (
     (!run.work && !run.task) || !run.copilotSessionId || !isTerminalRunTrigger(run.trigger) ||
@@ -731,9 +779,10 @@ export async function reconcileTerminalRun(
     data: { syncToken: token, syncOwnerPid: process.pid },
   });
   if (claim.count === 0) return;
-  const pairedLane = run.work?.sessionPair ? pairedWorkLane(run.work.sessionPair, run.copilotSessionId) : null;
-  const ownerLockKey = pairedLane
-    ? `paired:${run.workId}:${pairedLane}`
+  const matchedSlot = run.work ? findWorkSessionSlotBySessionId(run.work, run.copilotSessionId) : null;
+  const hasSessionGroup = Boolean(resolveWorkSessionSlots(run.work));
+  const ownerLockKey = matchedSlot
+    ? `paired:${run.workId}:${matchedSlot.slotKey}`
     : run.workId ? `work:${run.workId}` : `task:${run.taskId}`;
   try {
     await withRunStartLock([
@@ -758,7 +807,7 @@ export async function reconcileTerminalRun(
         return;
       }
       const workArtifactRoot = run.work
-        ? run.work.sessionPair
+        ? hasSessionGroup
           ? await verifyPairedRunDirectory(run.work, run)
           : run.work.directoryPath
         : null;
@@ -803,7 +852,8 @@ export async function reconcileTerminalRun(
       insights.completion = analyzeCopilotSessionEvents(events.slice(Math.max(0, latestPrompt))).completion;
       const priorUsage = analyzeCopilotSessionEvents(history.events.slice(0, cursor)).usage;
       const usageData = serializeCopilotTokenUsage(subtractCopilotTokenUsage(insights.usage, priorUsage));
-      const finalOutput = insights.completion.rootFinalOutput ?? lastAssistantMessage(events);
+      const rawFinalOutput = insights.completion.rootFinalOutput ?? lastAssistantMessage(events);
+      const finalOutput = rawFinalOutput ? redactSensitiveToolOutput(rawFinalOutput) : null;
       const unchanged = terminalLaunch.historySize === history.size &&
         terminalLaunch.historyModifiedAt?.getTime() === history.modifiedAt.getTime();
       const inactiveSince = active ? null : unchanged ? terminalLaunch.inactiveSince ?? now : now;
@@ -825,7 +875,7 @@ export async function reconcileTerminalRun(
       const executionPath = workArtifactRoot ?? run.executionPath ?? run.work?.directoryPath ?? (run.task ? getRepoWorkdirPath(run.task.repo) : null);
       if (!executionPath) throw new Error("The run has no working directory");
       const otherOwnerRun = await prisma.run.findFirst({
-        where: run.work?.sessionPair
+        where: hasSessionGroup
           ? {
               id: { not: run.id },
               copilotSessionId: run.copilotSessionId,
@@ -859,7 +909,7 @@ export async function reconcileTerminalRun(
       const outcome = history.incompleteTail
         ? { status: "UNKNOWN" as const, exitCode: finalActivity.exitCode, errorMessage: "Session history ends with an incomplete record" }
         : resolveTerminalRunOutcome(finalActivity.exitCode, insights.completion, run.providerId === CASEIQ_PROVIDER_ID);
-      const finalCommit = run.work?.sessionPair ? null : await getHeadCommit(executionPath).catch(() => null);
+      const finalCommit = hasSessionGroup ? null : await getHeadCommit(executionPath).catch(() => null);
       await finalizeWorkRunArtifacts({
         paths,
         snapshot: { ...checkpoint, ...outcome, finishedAt: now.toISOString(), gitAfterTree: sourceDiff.afterGitTree },
@@ -877,7 +927,7 @@ export async function reconcileTerminalRun(
         }),
       ]);
       if (run.work && run.work.status !== "ARCHIVED") {
-        const remainingActive = run.work.sessionPair
+        const remainingActive = hasSessionGroup
           ? Boolean(await prisma.run.findFirst({
               where: { id: { not: run.id }, workId: run.work.id, status: { in: ["PENDING", "RUNNING"] } },
               select: { id: true },
@@ -888,7 +938,7 @@ export async function reconcileTerminalRun(
         }
       }
       if (outcome.status !== "UNKNOWN") await rm(launchFile, { force: true }).catch(() => {});
-    }), { checkWorkAuthentication: !pairedLane || pairedLane === "CASEIQ" });
+    }), { checkWorkAuthentication: !matchedSlot || matchedSlot.engine === "CASEIQ" });
   } catch (error) {
     if (error instanceof RunStartInProgressError || error instanceof CopilotSessionInUseError) return;
     await prisma.terminalLaunch.updateMany({
@@ -951,9 +1001,12 @@ export async function launchNewWorkTerminal(
 ): Promise<{ runId: string; launcherPid: number | null }> {
   try {
     return await withRunStartLock([`work:${workId}`], async () => {
-      const work = await prisma.work.findFirst({ where: { id: workId, userId }, include: { sessionPair: true } });
+      const work = await prisma.work.findFirst({
+        where: { id: workId, userId },
+        include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } },
+      });
       if (!work) throw new TerminalStartError("Work not found", 404);
-      if (work.sessionPair) throw new TerminalStartError("Continue paired Sessions from the Work's Conversation.");
+      if (resolveWorkSessionSlots(work)) throw new TerminalStartError("Continue multi-session Runs from the Work's Conversation.");
       if (work.defaultEngine === "CASEIQ" && !caseIqOptions) {
         throw new TerminalStartError("Use Create & Run or Execute for CaseIQ. The CaseIQ Runtime runs in WorkBoard, not an ordinary Copilot Terminal.");
       }
@@ -1099,19 +1152,21 @@ export async function launchNewWorkTerminal(
         const launchEnvironmentOverrides = cliEnvironment
           ? buildTerminalLaunchEnvironmentOverrides(cliEnvironment)
           : undefined;
+        const nativeExecutable = !caseIqSpec ? tryResolveNativeCopilotExecutable() : null;
         if (caseIqOptions) await ensurePrivateRuntimeDirectory(path.dirname(launchFile));
-        await mkdir(path.dirname(launchFile), { recursive: true });
+        await mkdir(path.dirname(launchFile), { recursive: true, mode: 0o700 });
         await writeFile(
           launchFile,
           JSON.stringify({
             mode: "new",
             sessionId,
             workingDirectory: work.directoryPath,
+            ...(nativeExecutable ? { nativeExecutable } : {}),
             copilotArgs: [...copilotArgs, ...cliBridgeArgs],
             ...(launchEnvironmentOverrides ? { environment: launchEnvironmentOverrides } : {}),
             ...(caseIqSpec ? { providerId: CASEIQ_PROVIDER_ID, caseIqRequestFile: caseIqSpec.requestFile } : {}),
           }),
-          { encoding: "utf8", flag: "wx" }
+          { encoding: "utf8", flag: "wx", mode: 0o600 }
         );
         launcherPid = await spawnDetached(
           "wt.exe",
@@ -1120,16 +1175,16 @@ export async function launchNewWorkTerminal(
             "new",
             "new-tab",
             "--startingDirectory",
-            work.directoryPath,
+            escapeWindowsTerminalArg(work.directoryPath),
             "--title",
-            `Work Board ${runId.slice(0, 8)}`,
+            escapeWindowsTerminalArg(`Work Board ${runId.slice(0, 8)}`),
             "powershell.exe",
             "-NoLogo",
             "-NoProfile",
             ...(caseIqOptions ? [] : ["-ExecutionPolicy", "Bypass"]),
             "-File",
-            caseIqSpec?.script ?? launcherScript,
-            ...(caseIqSpec?.arguments ?? ["-LaunchFile", launchFile]),
+            escapeWindowsTerminalArg(caseIqSpec?.script ?? launcherScript),
+            ...(caseIqSpec?.arguments ?? ["-LaunchFile", launchFile]).map(escapeWindowsTerminalArg),
           ],
           work.directoryPath,
           caseIqSpec?.environment ?? cliEnvironment!

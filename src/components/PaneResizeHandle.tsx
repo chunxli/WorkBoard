@@ -6,7 +6,7 @@ type ResizeMotion = { value: number; move(deltaX: number): number };
 
 export default function PaneResizeHandle({
   className, controls, label, title = "Drag to resize. Double-click to reset.", value, min, max, resetValue,
-  formatValue, measure, keyboard, preview, commit, children,
+  formatValue, measure, keyboard, preview, commit, onReset, children,
 }: {
   className: string;
   controls: string;
@@ -21,6 +21,7 @@ export default function PaneResizeHandle({
   keyboard(value: number, key: string): number | null;
   preview(value: number | null): void;
   commit(value: number): void;
+  onReset?: () => void;
   children?: ReactNode;
 }) {
   const [previewValue, setPreviewValue] = useState<number | null>(null);
@@ -73,13 +74,18 @@ export default function PaneResizeHandle({
     }}
     onPointerCancel={(event) => finish(event.currentTarget, event.pointerId, null)}
     onLostPointerCapture={(event) => finish(event.currentTarget, event.pointerId, null)}
-    onDoubleClick={() => commit(resetValue)}
+    onDoubleClick={() => (onReset ? onReset() : commit(resetValue))}
     onKeyDown={(event) => {
       if (drag.current) {
         if (event.key === "Escape") {
           event.preventDefault();
           finish(event.currentTarget, drag.current.pointerId, null);
         }
+        return;
+      }
+      if (event.key === "Enter" && onReset) {
+        event.preventDefault();
+        onReset();
         return;
       }
       const current = measure(event.currentTarget);

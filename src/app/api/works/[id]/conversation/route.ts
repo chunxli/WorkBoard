@@ -1,11 +1,12 @@
 import { createReadStream } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { hostname } from "node:os";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { redactJsonlLine } from "@/lib/secret-redaction";
 import { getSessionUserId } from "@/lib/session";
 import { getLocalManagedWorkRuntime } from "@/lib/managed-work-runtime";
 import { getSteeringAvailabilityReason, isWorkSteeringRequestInFlight } from "@/lib/work-steering";
@@ -22,6 +23,7 @@ import { readPinTarget } from "@/lib/conversation-pins";
 import { webFollowUpBlockedReason } from "@/lib/runtime-provider";
 import { readNativeSessionBindingSync } from "@/lib/native-session-bindings";
 import { matchesPairedWorkspace } from "@/lib/work-pair-directories";
+import { resolveWorkSessionSlots } from "@/lib/work-session-pair";
 
 export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store", "Vary": "Cookie" };
@@ -44,11 +46,20 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   const { id } = await params;
   const work = await prisma.work.findFirst({
     where: { id, userId },
-    select: { id: true, hostname: true, status: true, directoryPath: true, promptHash: true, sessionPair: true },
+    select: {
+      id: true,
+      hostname: true,
+      status: true,
+      directoryPath: true,
+      promptHash: true,
+      sessionPair: true,
+      sessionSlots: { orderBy: { position: "asc" } },
+    },
   });
   if (!work) return NextResponse.json({ error: "Work not found" }, { status: 404, headers });
-  if (work.sessionPair && !parsed.data.runId) {
-    return NextResponse.json({ error: "Select Copilot CLI or CaseIQ in this Work's paired Conversation." }, { status: 409, headers });
+  const hasSessionGroup = Boolean(resolveWorkSessionSlots(work));
+  if (hasSessionGroup && !parsed.data.runId) {
+    return NextResponse.json({ error: "Select a Session in this Work's multi-session Conversation." }, { status: 409, headers });
   }
   const anchor = await prisma.run.findFirst({
     where: { workId: id, experimentVariantId: null, ...(parsed.data.runId ? { id: parsed.data.runId } : {}) },
@@ -69,7 +80,9 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     if (work.hostname && work.hostname !== hostname() || anchor?.hostname && anchor.hostname !== hostname()) {
       throw new ConversationReadError("This session is stored on another machine", 409);
     }
-    const pairedWork = work.sessionPair ? { directoryPath: work.directoryPath, sessionPair: work.sessionPair } : null;
+    const pairedWork = hasSessionGroup
+      ? { directoryPath: work.directoryPath, sessionPair: work.sessionPair, sessionSlots: work.sessionSlots }
+      : null;
     if (pairedWork && (!anchor || work.hostname !== hostname() || anchor.hostname !== hostname() ||
         anchor.taskId || !["WORK", "FOLLOW_UP", "TERMINAL_RESUME"].includes(anchor.trigger) || !matchesPairedWorkspace(pairedWork, anchor))) {
       throw new ConversationReadError("Select an original paired Session in this Work.", 409);
@@ -202,9 +215,40 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         timestamp: timestamp.toISOString() };
     }
     if (parsed.data.download) {
-      const filePath = getCopilotSessionEventsPath(sessionId);
-      const info = await stat(filePath);
-      const stream = createReadStream(filePath, { ...(info.size ? { end: info.size - 1 } : {}), signal: req.signal });
+      const filePath = path.resolve(/* turbopackIgnore: true */ getCopilotSessionEventsPath(sessionId));
+      const sessionDir = path.dirname(filePath);
+      const sessionStateDir = path.dirname(sessionDir);
+      for (const dir of [sessionStateDir, sessionDir]) {
+        const dirInfo = await lstat(/* turbopackIgnore: true */ dir);
+        if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
+          return NextResponse.json({ error: "Session history cannot be exported from a redirected directory." }, { status: 403, headers });
+        }
+      }
+      const info = await lstat(/* turbopackIgnore: true */ filePath);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        return NextResponse.json({ error: "Session history file is not an ordinary file." }, { status: 403, headers });
+      }
+      const rawStream = createReadStream(filePath, {
+        encoding: "utf8",
+        ...(info.size ? { end: info.size - 1 } : {}),
+        signal: req.signal,
+      });
+      let remainder = "";
+      const redactingStream = new Transform({
+        decodeStrings: false,
+        transform(chunk: string | Buffer, _encoding, callback) {
+          const text = remainder + (typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+          const lines = text.split("\n");
+          remainder = lines.pop() ?? "";
+          const out = lines.map((line) => `${redactJsonlLine(line)}\n`).join("");
+          callback(null, out);
+        },
+        flush(callback) {
+          callback(null, remainder ? redactJsonlLine(remainder) : "");
+        },
+      });
+      rawStream.on("error", (err) => redactingStream.destroy(err));
+      const stream = rawStream.pipe(redactingStream);
       return new Response(Readable.toWeb(stream) as ReadableStream, { headers: {
         ...headers, "Content-Type": "application/x-ndjson; charset=utf-8",
         "Content-Disposition": `attachment; filename="session-${sessionId}.jsonl"`,

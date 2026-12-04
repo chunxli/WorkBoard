@@ -29,6 +29,9 @@ export async function GET(
           caseIqSessionId: true,
         },
       },
+      sessionSlots: {
+        orderBy: { position: "asc" },
+      },
       runs: {
         where: { experimentVariantId: null },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -54,6 +57,7 @@ export async function GET(
       workHostname: work.hostname,
       defaultEngine: work.defaultEngine,
       sessionPair: work.sessionPair,
+      sessionSlots: work.sessionSlots,
       runs: work.runs,
     });
     return NextResponse.json(capabilities, { headers });

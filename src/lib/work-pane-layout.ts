@@ -1,4 +1,5 @@
 export const WORK_PANE_WIDTHS_KEY = "workboard.work-pane-widths";
+export const WORK_PANE_COLLAPSED_KEY = "workboard.work-pane-collapsed";
 
 export const workPaneCssProperties = {
   left: "--work-sidebar-width",
@@ -12,11 +13,31 @@ export const workPaneLimits = {
 
 export type WorkPane = keyof typeof workPaneLimits;
 export type WorkPaneWidths = Record<WorkPane, number>;
+export type WorkPaneCollapsed = Record<WorkPane, boolean>;
 
 export const defaultWorkPaneWidths: WorkPaneWidths = {
   left: workPaneLimits.left.initial,
   right: workPaneLimits.right.initial,
 };
+
+export const defaultWorkPaneCollapsed: WorkPaneCollapsed = {
+  left: false,
+  right: false,
+};
+
+export function readWorkPaneCollapsed(stored: string | null): WorkPaneCollapsed {
+  if (stored === null) return { ...defaultWorkPaneCollapsed };
+  const value: unknown = JSON.parse(stored);
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      typeof (value as Record<string, unknown>).left !== "boolean" ||
+      typeof (value as Record<string, unknown>).right !== "boolean") {
+    throw new Error("Invalid saved Work pane collapsed state.");
+  }
+  return {
+    left: (value as { left: boolean }).left,
+    right: (value as { right: boolean }).right,
+  };
+}
 
 function clampWorkPaneWidth(side: WorkPane, width: number): number {
   const { min, max } = workPaneLimits[side];
@@ -132,3 +153,43 @@ export const PAIRED_SESSION_SPLIT_INITIALIZER = `(() => {
     console.warn("[Work Board] Could not restore the paired Session split before paint.", error);
   }
 })();`;
+
+export const MULTI_SESSION_LANE_WIDTHS_KEY = "workboard.multi-session-lane-widths";
+export const multiSessionLaneWidthLimits = { min: 260, max: 1100, initial: 460 } as const;
+
+export function clampMultiSessionLaneWidth(width: number): number {
+  const { min, max } = multiSessionLaneWidthLimits;
+  return Math.round(Math.max(min, Math.min(max, width)));
+}
+
+export function movedMultiSessionLaneWidth(start: number, deltaX: number): number {
+  return clampMultiSessionLaneWidth(start + deltaX);
+}
+
+export function keyboardMultiSessionLaneWidth(width: number, key: string): number | null {
+  switch (key) {
+    case "ArrowLeft": return clampMultiSessionLaneWidth(width - 24);
+    case "ArrowRight": return clampMultiSessionLaneWidth(width + 24);
+    case "Home": return multiSessionLaneWidthLimits.min;
+    case "End": return multiSessionLaneWidthLimits.max;
+    case "Enter": return multiSessionLaneWidthLimits.initial;
+    default: return null;
+  }
+}
+
+export function readMultiSessionLaneWidths(stored: string | null): Record<string, number> {
+  if (stored === null) return {};
+  const value: unknown = JSON.parse(stored);
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid saved multi-session lane widths.");
+  }
+  const widths: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key || key.length > 64 || typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new Error("Invalid saved multi-session lane widths.");
+    }
+    widths[key] = clampMultiSessionLaneWidth(raw);
+    if (Object.keys(widths).length >= 16) break;
+  }
+  return widths;
+}

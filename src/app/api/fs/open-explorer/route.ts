@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUserId } from "@/lib/session";
-import { localTerminalAvailable } from "@/lib/local-terminal-policy";
+import { localTerminalAllowedForRequest } from "@/lib/local-terminal-policy";
 import { openDirectoryInExplorer } from "@/lib/local-explorer";
 
 const requestSchema = z.object({ path: z.string().trim().min(1).max(2000) }).strict();
@@ -9,7 +9,7 @@ const requestSchema = z.object({ path: z.string().trim().min(1).max(2000) }).str
 export async function POST(req: NextRequest) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  if (!localTerminalAvailable(req.nextUrl.hostname)) {
+  if (!localTerminalAllowedForRequest(req)) {
     return NextResponse.json(
       { error: "Windows Explorer can only be opened from this local Windows host" },
       { status: 403 }

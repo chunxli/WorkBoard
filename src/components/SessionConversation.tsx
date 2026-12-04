@@ -3,7 +3,11 @@
 import Link from "next/link";
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { ArrowDown, Bot, Check, ChevronDown, Download, ListPlus, LoaderCircle, Radio, Send, TerminalSquare, User, Wrench } from "lucide-react";
+import { ArrowDown, Bot, Check, ChevronDown, Download, ListPlus, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Radio, Send, TerminalSquare, User, Wrench } from "lucide-react";
+import {
+  defaultWorkPaneCollapsed, readWorkPaneCollapsed, WORK_PANE_COLLAPSED_KEY,
+  type WorkPane, type WorkPaneCollapsed,
+} from "@/lib/work-pane-layout";
 import MarkdownResult from "@/components/MarkdownResult";
 import CopyableCodeBlock from "@/components/CopyableCodeBlock";
 import { FollowUpComposerContext } from "@/components/FollowUpComposerContext";
@@ -17,10 +21,15 @@ import CaseIqStartupStatus from "@/components/CaseIqStartupStatus";
 import {
   CaseIqAuthenticationPanel,
   CaseIqSignInCallout,
+  isCaseIqAuthBannerNeeded,
   isCaseIqSignInCalloutVisible,
   useCaseIqAuthentication,
 } from "@/components/CaseIqAuthenticationPanel";
-import { CaseIqToolPermissionsPanel, useCaseIqToolPermissions } from "@/components/CaseIqToolPermissionsPanel";
+import {
+  CaseIqToolPermissionsPanel,
+  isCaseIqToolPermissionsBannerNeeded,
+  useCaseIqToolPermissions,
+} from "@/components/CaseIqToolPermissionsPanel";
 import { isCaseIqAuthenticationCommand } from "@/lib/caseiq-options";
 import { AttachmentDraft, MessageAttachments, useMessageAttachments } from "@/components/WorkMessageAttachments";
 import ComposerSavedPrompts from "@/components/ComposerSavedPrompts";
@@ -29,16 +38,23 @@ import type { WorkAttachment } from "@/lib/work-attachment-types";
 import { conversationTimeline, conversationTimelineRows, conversationToolActivityAt, isAuxiliaryEvent, isConversationMessage, withPendingFollowUp, type ConversationActivitySummary, type ConversationTimelineItem } from "@/lib/conversation-activity";
 import type { ConversationEvent, SessionConversationData } from "@/lib/session-conversation";
 import { ConversationPinsContext, ConversationPinsPanel, ConversationPinsProvider } from "@/components/ConversationPins";
-import ConversationMarkdown from "@/components/ConversationMarkdown";
+import ConversationMarkdown, { ConversationLink } from "@/components/ConversationMarkdown";
+import { transformConversationImageSrc, transformConversationLinkHref } from "@/lib/conversation-links";
 import AssistantReplyCopyActions from "@/components/AssistantReplyCopyActions";
 import type { ConversationPin } from "@/lib/conversation-pin-types";
 import PairedSessionPanels, {
-  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, pairedViewLanes, readPairedSessionView, type PairedLaneControl,
-  type PairedResultFilesAction, type PairedSessionView, type PairedTerminalResumeAction,
+  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, pairedViewSlots, readPairedSessionView,
+  type PairedLaneControl, type PairedResultFilesAction, type PairedSessionView,
+  type PairedTerminalResumeAction, type SessionSlotDescriptor,
 } from "@/components/PairedSessionPanels";
 import { pairedLaneInfo, readPairedFollowUpReceipt, type PairedWorkFollowUp, type PairedWorkLane, type PairedWorkReceipt } from "@/lib/work-session-pair";
 
-type LaneDisplay = {
+export type MultiSessionLaneDisplay = {
+  slotKey: string;
+  label: string;
+  engine: PairedWorkLane;
+  model?: string | null;
+  reasoningEffort?: string | null;
   sessionId: string;
   runId: string | null;
   isLive: boolean;
@@ -51,6 +67,8 @@ type LaneDisplay = {
   runActions?: ReactNode;
   runError?: ReactNode;
 };
+
+type LaneDisplay = Omit<MultiSessionLaneDisplay, "slotKey" | "label" | "engine">;
 type PairedAttempt = Omit<PairedWorkFollowUp, "attachmentIds"> & { attachmentIds?: string[]; draftFileIds: string };
 
 function eventTime(value: string | null, timeOnly = false): string {
@@ -59,8 +77,9 @@ function eventTime(value: string | null, timeOnly = false): string {
   return timeOnly ? date.toLocaleTimeString() : date.toLocaleString();
 }
 
-export function ConversationMessage({ event, relatedEvents = [event], workId, pendingRun }: {
+export function ConversationMessage({ event, relatedEvents = [event], workId, sessionId, lane, slotKey, pendingRun }: {
   event: ConversationEvent; relatedEvents?: ConversationEvent[]; workId?: string;
+  sessionId?: string | null; lane?: PairedWorkLane; slotKey?: string;
   pendingRun?: { id: string; status: string };
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -82,7 +101,7 @@ export function ConversationMessage({ event, relatedEvents = [event], workId, pe
           <ChevronDown size={12} className="shrink-0 transition-transform group-open:rotate-180" aria-hidden="true" />
         </summary>
         {(expanded || pinnedOpen) && <div className="space-y-2 pb-2 pt-1">{relatedEvents.map((record) => <div key={record.id} className="space-y-1">
-          {record.text && (record.role === "assistant" ? <ConversationMarkdown event={record} compact />
+          {record.text && (record.role === "assistant" ? <ConversationMarkdown event={record} compact workId={workId} sessionId={sessionId} lane={lane} slotKey={slotKey} />
             : <CopyableCodeBlock className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md bg-neutral-950/50 p-3 font-mono text-[11px] leading-5 text-neutral-300"><code>{record.text}</code></CopyableCodeBlock>)}
           <p className="break-all font-mono text-[10px] text-neutral-400">{record.type}{record.toolCallId ? ` / ${record.toolCallId}` : ""}{record.agentId ? ` / ${record.agentId}` : ""} · {eventTime(record.timestamp)}</p>
         </div>)}</div>}
@@ -98,7 +117,22 @@ export function ConversationMessage({ event, relatedEvents = [event], workId, pe
         <time className="ml-auto text-[10px] text-neutral-600" dateTime={event.timestamp ?? undefined}>{eventTime(event.timestamp)}</time>
         {pendingRun && <Link href={`/runs/${pendingRun.id}`} className="font-mono text-[10px]">{pendingRun.status} / {pendingRun.id.slice(0, 8)}</Link>}
       </div>
-      {event.role === "assistant" ? <ConversationMarkdown event={event} /> : <MarkdownResult content={event.text} copyCodeBlocks />}
+      {event.role === "assistant" ? (
+        <ConversationMarkdown event={event} workId={workId} sessionId={sessionId} lane={lane} slotKey={slotKey} />
+      ) : (
+        <MarkdownResult
+          content={event.text}
+          copyCodeBlocks
+          urlTransform={(value, key) =>
+            key === "src"
+              ? transformConversationImageSrc(value, { workId, sessionId, lane, slotKey })
+              : transformConversationLinkHref(value, { workId, sessionId, lane, slotKey })
+          }
+          components={{
+            a: ({ href, children }) => <ConversationLink href={href}>{children}</ConversationLink>,
+          }}
+        />
+      )}
       {workId && event.attachments?.length ? <MessageAttachments workId={workId} files={event.attachments} /> : null}
       {event.role === "assistant" && event.text.trim() ? (
         <AssistantReplyCopyActions markdown={event.text} containerRef={articleRef} />
@@ -107,7 +141,13 @@ export function ConversationMessage({ event, relatedEvents = [event], workId, pe
   );
 }
 
-function ConversationActivityGroup({ activity }: { activity: ConversationActivitySummary }) {
+function ConversationActivityGroup({ activity, workId, sessionId, lane, slotKey }: {
+  activity: ConversationActivitySummary;
+  workId?: string;
+  sessionId?: string | null;
+  lane?: PairedWorkLane;
+  slotKey?: string;
+}) {
   const { records, toolCount, eventCount, failures, status, timestamp } = activity;
   const active = status === "Running";
   const [manual, setManual] = useState<{ active: boolean; open: boolean } | null>(null);
@@ -119,15 +159,20 @@ function ConversationActivityGroup({ activity }: { activity: ConversationActivit
     <details className="work-activity-group min-w-0 text-xs" open={open} onToggle={(change) => {
       if (change.currentTarget.open !== open) setManual({ active, open: change.currentTarget.open });
     }}>
-      <summary className={`flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-0.5 hover:bg-neutral-800/50 [&::-webkit-details-marker]:hidden ${failures ? "text-red-400" : "text-neutral-400"}`}>
+      <summary className="flex min-h-7 cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-0.5 text-neutral-400 hover:bg-neutral-800/50 [&::-webkit-details-marker]:hidden">
         {active ? <LoaderCircle size={13} className="shrink-0 animate-spin" aria-hidden="true" /> : <Wrench size={13} className="shrink-0" aria-hidden="true" />}
         <span className="font-medium">{toolCount ? "Tools & run details" : "Run details"}</span>
-        <span className="min-w-0 truncate">{toolCount ? `${toolCount} tool${toolCount === 1 ? "" : "s"} · ` : ""}{eventCount} events · {status}{failures ? ` · ${failures} failed` : ""}</span>
+        <span className="min-w-0 truncate">
+          {toolCount ? `${toolCount} tool${toolCount === 1 ? "" : "s"} · ` : ""}{eventCount} events ·{" "}
+          {status === "Failed"
+            ? <span className="text-red-400">{status}{failures ? ` · ${failures} failed` : ""}</span>
+            : <>{status}{failures ? <span className="text-red-400">{` · ${failures} failed`}</span> : null}</>}
+        </span>
         <time className="ml-auto shrink-0 text-[10px]" dateTime={timestamp ?? undefined} title={eventTime(timestamp)} aria-label={eventTime(timestamp)}>{eventTime(timestamp, true)}</time>
         <ChevronDown size={12} className={`shrink-0 transition-transform ${open ? "rotate-180" : ""}`} aria-hidden="true" />
       </summary>
       <div className="work-activity-records py-1 pl-2">
-        {records.map((record) => <ConversationMessage key={record.id} event={record.events[0]} relatedEvents={record.events} />)}
+        {records.map((record) => <ConversationMessage key={record.id} event={record.events[0]} relatedEvents={record.events} workId={workId} sessionId={sessionId} lane={lane} slotKey={slotKey} />)}
       </div>
     </details>
   );
@@ -279,26 +324,29 @@ export async function readEarlierConversationPages<Page extends Pick<SessionConv
   }
 }
 
-export function ConversationTimelineEntries({ timeline, workId, isLive, pendingRun, startup }: {
-  timeline: ConversationTimelineItem[]; workId: string; isLive: boolean;
+export function ConversationTimelineEntries({ timeline, workId, sessionId, lane, slotKey, isLive, pendingRun, startup }: {
+  timeline: ConversationTimelineItem[]; workId: string;
+  sessionId?: string | null; lane?: PairedWorkLane; slotKey?: string;
+  isLive: boolean;
   pendingRun?: { id: string; status: string }; startup?: ReactNode;
 }) {
   return <>
     {conversationTimelineRows(timeline, isLive).map((item) => item.kind === "activity"
-      ? <ConversationActivityGroup key={item.id} activity={item} />
-      : <ConversationMessage key={item.event.id} event={item.event} workId={workId}
+      ? <ConversationActivityGroup key={item.id} activity={item} workId={workId} sessionId={sessionId} lane={lane} slotKey={slotKey} />
+      : <ConversationMessage key={item.event.id} event={item.event} workId={workId} sessionId={sessionId} lane={lane} slotKey={slotKey}
         pendingRun={item.event.type === "work.follow_up" && item.event.id === `follow-up:${pendingRun?.id}`
           ? pendingRun : undefined} />)}
     {startup}
   </>;
 }
 
-export default function SessionConversation({ workId, runId, runtimeEngine, initialLog, isLive, awaitingRunStart = false, historySync, outputFormat, runActions, workHeader, workActions, notices, runError, panels = [], fileBrowser,
+export default function SessionConversation({ workId, runId, runtimeEngine, initialLog, initialData, isLive, awaitingRunStart = false, historySync, outputFormat, runActions, workHeader, workActions, notices, runError, panels = [], fileBrowser,
   paired, lane, visible = true, onLaneControl, onOpenConfiguration, resultFiles }: {
   workId: string;
   runId: string | null;
   runtimeEngine: "CLI" | "SDK" | "CASEIQ" | null;
   initialLog: string;
+  initialData?: SessionConversationData | null;
   isLive: boolean;
   awaitingRunStart?: boolean;
   historySync: boolean;
@@ -310,21 +358,29 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   runError?: ReactNode;
   panels?: { id: string; label: string; content: ReactNode }[];
   fileBrowser?: ReactNode;
-  paired?: { lanes: Record<PairedWorkLane, LaneDisplay>; sendBlockedReason: string | null };
+  paired?: {
+    lanes?: Record<PairedWorkLane, LaneDisplay>;
+    slots?: readonly MultiSessionLaneDisplay[];
+    sendBlockedReason: string | null;
+  };
   lane?: {
     kind: PairedWorkLane;
+    slotKey?: string;
+    label?: string;
+    model?: string | null;
+    reasoningEffort?: string | null;
     sessionId: string;
     terminalResume?: { canOpenLocal: boolean; state: "ready" | "active" | "unavailable" };
   };
   visible?: boolean;
-  onLaneControl?(lane: PairedWorkLane, control: PairedLaneControl): void;
+  onLaneControl?(slotKey: string, control: PairedLaneControl): void;
   onOpenConfiguration?(): void;
   resultFiles?: PairedResultFilesAction;
 }) {
   const router = useRouter();
-  const [data, setData] = useState<SessionConversationData | null>(null);
-  const [events, setEvents] = useState<ConversationEvent[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<SessionConversationData | null>(initialData ?? null);
+  const [events, setEvents] = useState<ConversationEvent[]>(() => initialData?.events ?? []);
+  const [loading, setLoading] = useState(initialData === undefined);
   const [earlierLoading, setEarlierLoading] = useState(false);
   const [pinWindow, setPinWindow] = useState<SessionConversationData | null>(null);
   const [pinTarget, setPinTarget] = useState<ConversationPin | null>(null);
@@ -350,16 +406,46 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   const attachments = useMessageAttachments(workId);
   const [frozenDraft, setFrozenDraft] = useState(false);
   const [submittedView, setSubmittedView] = useState<PairedSessionView>("both");
-  const [laneControls, setLaneControls] = useState<Partial<Record<PairedWorkLane, PairedLaneControl>>>({});
+  const [laneControls, setLaneControls] = useState<Partial<Record<string, PairedLaneControl>>>({});
+  const [excludedTargets, setExcludedTargets] = useState<ReadonlySet<string>>(() => new Set());
   const pairedAttempt = useRef<PairedAttempt | null>(null);
   const pairSending = useRef(false);
-  const recordLaneControl = useCallback((kind: PairedWorkLane, control: PairedLaneControl) => {
+  const recordLaneControl = useCallback((slotKey: string, control: PairedLaneControl) => {
     setLaneControls((current) => {
-      const previous = current[kind];
+      const previous = current[slotKey];
       return previous?.parentRunId === control.parentRunId && previous.blockedReason === control.blockedReason &&
-        previous.queued === control.queued ? current : { ...current, [kind]: control };
+        previous.queued === control.queued ? current : { ...current, [slotKey]: control };
     });
   }, []);
+  const pairedSlots = useMemo<MultiSessionLaneDisplay[]>(() => {
+    if (!paired) return [];
+    if (paired.slots && paired.slots.length > 0) return [...paired.slots];
+    if (paired.lanes) {
+      return [
+        { slotKey: "CLI", label: pairedLaneInfo.CLI.label, engine: "CLI", ...paired.lanes.CLI },
+        { slotKey: "CASEIQ", label: pairedLaneInfo.CASEIQ.label, engine: "CASEIQ", ...paired.lanes.CASEIQ },
+      ];
+    }
+    return [];
+  }, [paired]);
+  const pairedDescriptors = useMemo<SessionSlotDescriptor[]>(
+    () =>
+      pairedSlots.map(({ slotKey, label, engine, model, reasoningEffort }) => ({
+        slotKey,
+        label,
+        engine,
+        model,
+        reasoningEffort,
+      })),
+    [pairedSlots],
+  );
+  const isLegacyTwoLane = Boolean(
+    pairedSlots.length === 2 &&
+      pairedSlots[0].slotKey === "CLI" &&
+      pairedSlots[0].engine === "CLI" &&
+      pairedSlots[1].slotKey === "CASEIQ" &&
+      pairedSlots[1].engine === "CASEIQ",
+  );
   const attempt = useRef<{
     requestId: string; text: string; fileIds: string; kind: "steer" | "follow-up" | "queue";
     runId: string; sessionId: string; expectedParentRunId: string | null | undefined; dispatched: boolean;
@@ -378,6 +464,8 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   const [localPanel, setLocalPanel] = useState("conversation");
   const [wideFiles, setWideFiles] = useState(false);
   const [verticalTabs, setVerticalTabs] = useState(false);
+  const [collapsedPanes, setCollapsedPanes] = useState<WorkPaneCollapsed>(defaultWorkPaneCollapsed);
+  const editedCollapsedPanes = useRef(false);
   const fileLocations = useWorkFileLocations();
   const filesPanel = useRef<HTMLElement>(null);
   const resultFilesOpener = useRef<HTMLButtonElement | null>(null);
@@ -386,7 +474,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   const panelPrefix = useId();
   const hasWorkspace = Boolean(workHeader);
   const searchParams = useSearchParams();
-  const pairedView = sending || frozenDraft ? submittedView : readPairedSessionView(searchParams.get("sessionView"));
+  const pairedView = sending || frozenDraft ? submittedView : readPairedSessionView(searchParams.get("sessionView"), pairedDescriptors);
   const setPairedView = (view: PairedSessionView) => {
     if (sending || frozenDraft || pairedView === view) return;
     const url = new URL(window.location.href);
@@ -422,31 +510,72 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   const latestRunId = useRef(runId);
   const reload = useRef<() => Promise<void>>(async () => {});
   const { canSteer, canFollowUp, canQueue } = conversationControlCapabilities(data, runtimeEngine, runId, isLive);
-  const authentication = useCaseIqAuthentication(workId, runId, runtimeEngine === "CASEIQ" && runId !== null,
+  const caseIqAccessEnabled = runtimeEngine === "CASEIQ" && runId !== null && !awaitingRunStart;
+  const authentication = useCaseIqAuthentication(workId, runId, caseIqAccessEnabled,
     visible && (lane !== undefined || hasWorkspace && selectedPanel === "conversation"));
-  const toolPermissions = useCaseIqToolPermissions(workId, runId, runtimeEngine === "CASEIQ" && runId !== null);
+  const toolPermissions = useCaseIqToolPermissions(workId, runId, caseIqAccessEnabled);
   const authenticationCommand = runtimeEngine === "CASEIQ" && isCaseIqAuthenticationCommand(draft);
   const canSubmit = !authentication.reserved && (isLive ? canQueue : canFollowUp);
   const laneKind = lane?.kind;
+  const laneSlotKey = lane?.slotKey ?? lane?.kind;
+  const laneLabel = lane?.label ?? (laneKind ? pairedLaneInfo[laneKind].label : undefined);
   const laneSessionId = lane?.sessionId;
   useEffect(() => {
-    if (!laneKind || !onLaneControl) return;
+    if (!laneSlotKey || !onLaneControl) return;
     const queued = Boolean(data?.canQueue && data.queueParentRunId);
     const matches = data && data.sessionId === laneSessionId && data.anchorRunId === runId;
     const parentRunId = data && matches && !conversationReadError && !authentication.reserved
       ? queued ? data.queueParentRunId : data.canFollowUp ? data.continuationParentRunId : null
       : null;
-    onLaneControl(laneKind, { parentRunId, queued, blockedReason: parentRunId ? null
+    onLaneControl(laneSlotKey, { parentRunId, queued, blockedReason: parentRunId ? null
       : conversationReadError ?? (authentication.reserved ? "Finish SupportIQ sign-in first."
         : !runId ? "The original Run is unavailable."
           : !matches ? null
             : (isLive ? data.queueBlockedReason : data.blockedReason) ?? "No recorded Session to continue.") });
-  }, [laneKind, laneSessionId, onLaneControl, data, runId, conversationReadError, authentication.reserved, isLive]);
-  const targets = pairedViewLanes(pairedView);
-  const pairReady = paired && !paired.sendBlockedReason && targets.every((kind) => laneControls[kind]?.parentRunId);
-  const pairQueues = targets.some((kind) => laneControls[kind]?.queued);
+  }, [laneSlotKey, laneSessionId, onLaneControl, data, runId, conversationReadError, authentication.reserved, isLive]);
+  const visibleSlots = pairedViewSlots(pairedView, pairedDescriptors);
+  const selectedTargetKeys = useMemo(() => {
+    const allowed = new Set(pairedDescriptors.map((slot) => slot.slotKey));
+    const active = new Set<string>();
+    for (const slot of pairedDescriptors) {
+      if (!excludedTargets.has(slot.slotKey)) active.add(slot.slotKey);
+    }
+    if (active.size === 0) {
+      for (const key of allowed) active.add(key);
+    }
+    return active;
+  }, [pairedDescriptors, excludedTargets]);
+  const toggleFollowUpTarget = useCallback((slotKey: string) => {
+    if (sending || frozenDraft) return;
+    setExcludedTargets((current) => {
+      const next = new Set(current);
+      if (next.has(slotKey)) {
+        next.delete(slotKey);
+      } else {
+        const remaining = pairedDescriptors.filter((slot) => slot.slotKey !== slotKey && !next.has(slot.slotKey));
+        if (remaining.length === 0) return current;
+        next.add(slotKey);
+      }
+      return next;
+    });
+  }, [pairedDescriptors, sending, frozenDraft]);
+  const targetSlots =
+    pairedView === "both"
+      ? visibleSlots.filter((slot) => selectedTargetKeys.has(slot.slotKey))
+      : visibleSlots;
+  const pairReady =
+    paired &&
+    targetSlots.length > 0 &&
+    !paired.sendBlockedReason &&
+    targetSlots.every((slot) => laneControls[slot.slotKey]?.parentRunId);
+  const pairQueues = targetSlots.some((slot) => laneControls[slot.slotKey]?.queued);
   const pairedAuthenticationDraft = Boolean(paired && isCaseIqAuthenticationCommand(draft));
-  const pairTargetLabel = pairedView === "both" ? "both Sessions" : pairedLaneInfo[pairedView].label;
+  const pairTargetLabel =
+    targetSlots.length === 1
+      ? targetSlots[0].label
+      : isLegacyTwoLane && targetSlots.length === 2
+        ? "both Sessions"
+        : `${targetSlots.length} Sessions`;
   const hasPairedSessions = Boolean(paired);
 
   const updateDraft = useCallback((value: string) => {
@@ -803,17 +932,19 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   async function sendToPair(text: string) {
     if (!paired || pairSending.current || (!text && !attachments.files.length)) return;
     if (isCaseIqAuthenticationCommand(text)) {
-      setSendError("Use Sign in to SupportIQ in the CaseIQ pane. This command is not sent to either Session.");
+      setSendError("Use Sign in to SupportIQ in the CaseIQ pane. This command is not sent to any Session.");
       return;
     }
     if (!frozenDraft && !pairReady) return;
-    const selected = targets.flatMap((kind) => {
-      const parentRunId = laneControls[kind]?.parentRunId;
-      return parentRunId ? [{ lane: kind, expectedParentRunId: parentRunId }] : [];
+    const selected = targetSlots.flatMap((slot) => {
+      const parentRunId = laneControls[slot.slotKey]?.parentRunId;
+      return parentRunId
+        ? [{ lane: slot.engine, ...(isLegacyTwoLane ? {} : { slotKey: slot.slotKey }), expectedParentRunId: parentRunId }]
+        : [];
     });
     const previous = pairedAttempt.current;
     const retrying = previous?.attachmentIds !== undefined;
-    if (!retrying && selected.length !== targets.length) return;
+    if (!retrying && selected.length !== targetSlots.length) return;
     const draftFileIds = attachments.files.map((file) => file.id).join(",");
     const submission: PairedAttempt = previous && (retrying || previous.prompt === text && previous.draftFileIds === draftFileIds &&
       JSON.stringify(previous.targets) === JSON.stringify(selected))
@@ -823,7 +954,15 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     setSubmittedView(pairedView);
     setSending(true); setSendError(null); setNotice(null);
     const { action, requestId, prompt, targets: frozenTargets } = submission;
-    const destinations = frozenTargets.map(({ lane: kind }) => ({ lane: kind, sessionId: paired.lanes[kind].sessionId }));
+    const destinations = frozenTargets.map((targetItem) => {
+      const key = targetItem.slotKey ?? targetItem.lane;
+      const matched = pairedSlots.find((slot) => slot.slotKey === key);
+      return {
+        lane: targetItem.lane,
+        ...(isLegacyTwoLane ? {} : { slotKey: key }),
+        sessionId: matched?.sessionId ?? "",
+      };
+    });
     const sessions = destinations.map(({ sessionId }) => sessionId);
     const refreshTargets = () => window.dispatchEvent(new CustomEvent("workboard:paired-follow-up-changed", { detail: { workId, sessions } }));
     try {
@@ -1061,9 +1200,35 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     pendingWorkspaceFocus.current = null;
   }, [activePanel, panelPrefix, wideFiles, workspaceFocusVersion]);
 
-  function openResultFiles(kind: PairedWorkLane, opener: HTMLButtonElement) {
+  const setPaneCollapsed = useCallback((side: WorkPane, nextCollapsed?: boolean) => {
+    editedCollapsedPanes.current = true;
+    setCollapsedPanes((prior) => {
+      const target = typeof nextCollapsed === "boolean" ? nextCollapsed : !prior[side];
+      if (prior[side] === target) return prior;
+      const next = { ...prior, [side]: target };
+      try { window.localStorage.setItem(WORK_PANE_COLLAPSED_KEY, JSON.stringify(next)); }
+      catch (error) { console.warn("[Work Board] Could not save collapsed panel state.", error); }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!hasWorkspace) return;
+    const timer = setTimeout(() => {
+      if (editedCollapsedPanes.current) return;
+      try {
+        setCollapsedPanes(readWorkPaneCollapsed(window.localStorage.getItem(WORK_PANE_COLLAPSED_KEY)));
+      } catch (error) {
+        console.warn("[Work Board] Could not restore collapsed panel state.", error);
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [hasWorkspace]);
+
+  function openResultFiles(locationKey: string, opener: HTMLButtonElement) {
     resultFilesOpener.current = wideFiles ? null : opener;
-    fileLocations.selectLocation(kind);
+    fileLocations.selectLocation(locationKey);
+    if (wideFiles && collapsedPanes.right) setPaneCollapsed("right", false);
     pendingWorkspaceFocus.current = "files";
     requestWorkspaceFocus((current) => current + 1);
     if (!wideFiles) setSelectedPanel("files");
@@ -1075,7 +1240,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     setSelectedPanel("conversation");
   }
 
-  const usageInSidebar = hasWorkspace && verticalTabs;
+  const usageInSidebar = hasWorkspace && verticalTabs && !collapsedPanes.left;
   const disclosureGroup = lane ? `${panelPrefix}-session-resources` : undefined;
   const sessionUsage = activePanel === "conversation" && view === "conversation" && data?.sessionId && data.anchorRunId === runId
     ? <SessionUsagePanel usage={readError ? null : data.sessionUsage ?? null} expanded={usageInSidebar} disclosureGroup={disclosureGroup} /> : null;
@@ -1139,13 +1304,24 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     </div>
   </aside> : null;
 
-  const signInCalloutVisible = runtimeEngine === "CASEIQ" && Boolean(runId) && isCaseIqSignInCalloutVisible({
+  const signInCalloutVisible = runtimeEngine === "CASEIQ" && Boolean(runId) && !awaitingRunStart && isCaseIqSignInCalloutVisible({
     status: authentication.status,
     opening: authentication.opening,
     stoppingRuns: authentication.stoppingRuns,
     uncertain: authentication.uncertain,
     error: authentication.error,
   });
+  const isTransientStartupBindingError = (message: string | null) =>
+    Boolean(isLive && message && /original CaseIQ binding is unavailable/i.test(message));
+  const showCaseIqAuthBanner =
+    caseIqAccessEnabled &&
+    !signInCalloutVisible &&
+    !isTransientStartupBindingError(authentication.error) &&
+    isCaseIqAuthBannerNeeded(authentication);
+  const showCaseIqToolPermissionsBanner =
+    caseIqAccessEnabled &&
+    !isTransientStartupBindingError(toolPermissions.error) &&
+    isCaseIqToolPermissionsBannerNeeded(toolPermissions);
   const signInCallout = signInCalloutVisible ? <CaseIqSignInCallout authentication={authentication} /> : null;
   const queuedCount = data?.queuedMessageCount ?? 0;
   const queueTitle = `${queuedCount} queued message${queuedCount === 1 ? "" : "s"}`;
@@ -1207,7 +1383,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       ? pairedAuthenticationDraft
         ? "Use Sign in to SupportIQ in the CaseIQ pane."
         : !pairReady
-          ? paired.sendBlockedReason ?? targets.map((kind) => laneControls[kind]?.blockedReason).find(Boolean) ?? "Checking target Session readiness..."
+          ? paired.sendBlockedReason ?? targetSlots.map((slot) => laneControls[slot.slotKey]?.blockedReason).find(Boolean) ?? "Checking target Session readiness..."
           : null
       : authentication.reserved
         ? "Finish SupportIQ sign-in before sending another message."
@@ -1257,9 +1433,9 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
             ? "ready"
             : "unavailable",
     disabledReason: laneAuthReserved
-      ? `Finish SupportIQ sign-in before resuming ${pairedLaneInfo[lane.kind].label} in Windows Terminal`
+      ? `Finish SupportIQ sign-in before resuming ${laneLabel ?? pairedLaneInfo[lane.kind].label} in Windows Terminal`
       : laneManagedLive
-        ? `Wait for ${pairedLaneInfo[lane.kind].label}'s Run to finish before resuming in Windows Terminal`
+        ? `Wait for ${laneLabel ?? pairedLaneInfo[lane.kind].label}'s Run to finish before resuming in Windows Terminal`
         : lane.terminalResume && !lane.terminalResume.canOpenLocal
           ? "Local Windows Terminal is only available on the owning host"
           : null,
@@ -1271,7 +1447,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     <div id={lane ? `${panelPrefix}-session` : "session-conversation"}
       className={hasWorkspace ? `work-detail-layout min-w-0${paired ? " work-detail-layout-paired" : ""}` : lane ? "work-paired-session" : "min-w-0 space-y-2"}
       style={workspaceStyle}>
-      {lane ? <PairedLaneToolbar lane={lane.kind} sessionId={lane.sessionId} headingId={headingId} runActions={runActions}
+      {lane ? <PairedLaneToolbar lane={lane.kind} label={laneLabel} modelLabel={lane.model} reasoningEffort={lane.reasoningEffort} sessionId={lane.sessionId} headingId={headingId} runActions={runActions}
         raw={view === "raw"} hasRun={runId !== null} showLatest={events.length > 0 || pinWindow ? showLatest : undefined}
         newMessages={newPairedMessages} resultFiles={resultFiles}
         terminalResume={laneTerminalResume}
@@ -1299,9 +1475,52 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
           {view === "conversation" && <button type="button" title="Latest messages" aria-label="Latest messages" onClick={showLatest}
             className="work-toolbar-control grid size-8 place-items-center rounded-md hover:bg-neutral-800"><ArrowDown size={14} aria-hidden="true" /></button>}
         </div>}
+        {hasWorkspace && (
+          <div className="work-pane-toggles" role="group" aria-label="Panel layout">
+            <button
+              type="button"
+              onClick={() => setPaneCollapsed("left")}
+              aria-pressed={!collapsedPanes.left}
+              aria-controls={sidebarId}
+              aria-label={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
+              title={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
+              className={`work-toolbar-control work-pane-toggle-left size-8 place-items-center rounded-md transition ${
+                collapsedPanes.left
+                  ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+                  : "bg-neutral-800/70 text-neutral-200 hover:bg-neutral-800"
+              }`}
+            >
+              {collapsedPanes.left ? <PanelLeftOpen size={15} aria-hidden="true" /> : <PanelLeftClose size={15} aria-hidden="true" />}
+            </button>
+            {fileBrowser && (
+              <button
+                type="button"
+                onClick={() => setPaneCollapsed("right")}
+                aria-pressed={!collapsedPanes.right}
+                aria-controls={filesId}
+                aria-label={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
+                title={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
+                className={`work-toolbar-control work-pane-toggle-right size-8 place-items-center rounded-md transition ${
+                  collapsedPanes.right
+                    ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+                    : "bg-neutral-800/70 text-neutral-200 hover:bg-neutral-800"
+                }`}
+              >
+                {collapsedPanes.right ? <PanelRightOpen size={15} aria-hidden="true" /> : <PanelRightClose size={15} aria-hidden="true" />}
+              </button>
+            )}
+          </div>
+        )}
         {workActions}
       </Toolbar>}
-      <WorkWorkspace sidebar={sidebar} sidebarId={sidebarId} files={files} filesId={filesId}>
+      <WorkWorkspace
+        sidebar={sidebar}
+        sidebarId={sidebarId}
+        files={files}
+        filesId={filesId}
+        leftCollapsed={collapsedPanes.left}
+        rightCollapsed={collapsedPanes.right}
+      >
         <section id={`${panelPrefix}-panel-conversation`} role={hasWorkspace ? "tabpanel" : undefined}
           aria-labelledby={hasWorkspace ? `${panelPrefix}-tab-conversation` : headingId}
           hidden={activePanel !== "conversation"} className={hasWorkspace || lane
@@ -1311,21 +1530,28 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
             {terminalError && <p role="alert" className="text-xs text-red-400">{terminalError}</p>}
           </div> : notices}
           {paired ? <PairedSessionPanels view={pairedView} setView={setPairedView} locked={sending || frozenDraft}
-            renderLane={(kind, shown) => {
-              const { sessionId, historySync: laneHistorySync, terminalResume, ...display } = paired.lanes[kind];
-              return <SessionConversation key={sessionId} workId={workId} {...display} runtimeEngine={kind}
+            slots={pairedDescriptors}
+            renderLane={(slotKey, shown) => {
+              const slot = pairedSlots.find((item) => item.slotKey === slotKey);
+              if (!slot) return null;
+              const {
+                slotKey: key, label, engine, model, reasoningEffort, sessionId,
+                historySync: laneHistorySync, terminalResume, ...display
+              } = slot;
+              return <SessionConversation key={sessionId} workId={workId} {...display} runtimeEngine={engine}
                 historySync={laneHistorySync ?? false}
-                lane={{ kind, sessionId, terminalResume }} visible={shown && activePanel === "conversation"} onLaneControl={recordLaneControl}
-                resultFiles={fileBrowser && hasWorkspace ? { panelId: filesId, open: (opener) => openResultFiles(kind, opener) } : undefined}
-                onOpenConfiguration={kind === "CASEIQ" ? () => setSelectedPanel("mcp") : undefined} />;
+                lane={{ kind: engine, slotKey: key, label, model, reasoningEffort, sessionId, terminalResume }}
+                visible={shown && activePanel === "conversation"} onLaneControl={recordLaneControl}
+                resultFiles={fileBrowser && hasWorkspace ? { panelId: filesId, open: (opener) => openResultFiles(key, opener) } : undefined}
+                onOpenConfiguration={engine === "CASEIQ" ? () => setSelectedPanel("mcp") : undefined} />;
             }} />
           : <>
           {isLive && runId && runtimeEngine === "SDK" && <ManagedRuntimePanel key={runId} workId={workId} runId={runId} />}
-          {runtimeEngine === "CASEIQ" && runId && <div className="caseiq-runtime-banners" aria-label="CaseIQ access controls">
-            {!signInCalloutVisible && <CaseIqAuthenticationPanel authentication={authentication} />}
-            <CaseIqToolPermissionsPanel permissions={toolPermissions}
+          {(showCaseIqAuthBanner || showCaseIqToolPermissionsBanner) && <div className="caseiq-runtime-banners" aria-label="CaseIQ access controls">
+            {showCaseIqAuthBanner && <CaseIqAuthenticationPanel authentication={authentication} />}
+            {showCaseIqToolPermissionsBanner && <CaseIqToolPermissionsPanel permissions={toolPermissions}
               onOpenConfiguration={onOpenConfiguration ?? (hasWorkspace && panels.some((panel) => panel.id === "mcp")
-                ? () => setSelectedPanel("mcp") : undefined)} />
+                ? () => setSelectedPanel("mcp") : undefined)} />}
           </div>}
           {notice && <p role="status" className="text-xs text-neutral-500">{notice}</p>}
           {conversationReadError && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm text-red-400">{conversationReadError}<button type="button"
@@ -1358,21 +1584,26 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
               if (laneSessionId && nearBottom.current) setNewPairedMessages(false);
             }}>
             {lane && !runId ? <p role="status" className="py-3 text-sm text-neutral-400">The original Run is unavailable. No other Session was selected.</p>
-              : loading && <p className="flex items-center gap-2 py-6 text-sm text-neutral-500"><LoaderCircle size={14} className="animate-spin" aria-hidden="true" />Loading conversation...</p>}
+              : loading && <div role="status" className="flex h-full min-h-40 items-center justify-center gap-2.5 py-10 text-sm text-neutral-400">
+                <LoaderCircle size={18} className="shrink-0 animate-spin text-emerald-500" aria-hidden="true" />
+                <span>Loading conversation...</span>
+              </div>}
             {!loading && (pinWindow?.hasEarlier ?? data?.hasEarlier) && <p role="status" className="flex min-h-11 items-center justify-center gap-2 text-xs text-neutral-500">
               {earlierLoading
                 ? <><LoaderCircle size={14} className="animate-spin" aria-hidden="true" />Loading earlier messages...</>
                 : <button type="button" aria-label="Load earlier messages" onClick={() => void loadEarlier()} className="min-h-11 px-2 hover:text-neutral-300">Scroll up to load earlier messages</button>}
             </p>}
             {!loading && !awaitingRunStart && timeline.length === 0 && <p className="py-6 text-sm text-neutral-500">{data?.historyUnavailableReason ?? "Waiting for recorded messages..."}</p>}
-            <ConversationTimelineEntries timeline={timeline} workId={workId} isLive={isLive}
+            <ConversationTimelineEntries timeline={timeline} workId={workId}
+              sessionId={data?.sessionId ?? laneSessionId ?? null} lane={laneKind} slotKey={laneSlotKey}
+              isLive={isLive}
               pendingRun={pendingMessage ? { id: pendingMessage.runId, status: pendingRun?.status ?? "PENDING" } : undefined}
               startup={caseIqLive && runId && !pinWindow ? <div key={runId} ref={startupContainer}
                 data-startup-run-id={runId} className="py-2 empty:hidden">
                 <CaseIqStartupStatus runId={runId} onShowLogs={() => setView("raw")}
                   toolActivityAt={conversationToolActivityAt(events)} />
               </div> : undefined} />
-            {runId && !awaitingRunStart && !pinWindow && timeline.length === 0 && (!lane || initialLog || isLive || runError) &&
+            {!loading && runId && !awaitingRunStart && !pinWindow && timeline.length === 0 && (!lane || initialLog || isLive || runError) &&
               <section aria-label="Run startup and output" className="space-y-2 py-3">
               <h3 className="text-xs font-semibold text-neutral-300">Run startup and output</h3>
               <p className="text-xs text-neutral-500">
@@ -1390,7 +1621,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
           {!lane && !usageInSidebar && sessionUsage}
           {lane && <>
             {signInCallout}
-            <div className="work-paired-lane-footer" role="group" aria-label={`${pairedLaneInfo[lane.kind].label} session details`}>
+            <div className="work-paired-lane-footer" role="group" aria-label={`${laneLabel ?? pairedLaneInfo[lane.kind].label} session details`}>
               {sessionUsage}
               {queueItems && <details className="work-paired-resource" name={disclosureGroup}>
                 <summary className="work-paired-resource-toggle" title={queueTitle}>
@@ -1417,8 +1648,16 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
                 <label htmlFor="session-follow-up" className="shrink-0 text-xs font-semibold text-neutral-100">
                   Follow Up<span className="sr-only"> to {pairTargetLabel}</span>
                 </label>
-                <PairedFollowUpTargets view={pairedView} controls={laneControls} blockedReason={paired.sendBlockedReason}
-                  locked={sending || frozenDraft} hintId={pairedTargetsHintId} />
+                <PairedFollowUpTargets
+                  view={pairedView}
+                  slots={pairedDescriptors}
+                  selectedKeys={selectedTargetKeys}
+                  onToggleTarget={toggleFollowUpTarget}
+                  controls={laneControls}
+                  blockedReason={paired.sendBlockedReason}
+                  locked={sending || frozenDraft}
+                  hintId={pairedTargetsHintId}
+                />
               </div>
               {pairedAuthenticationDraft && <p id={pairedAuthHintId} role="status" className="text-xs text-amber-300">
                 Use SupportIQ sign-in in the CaseIQ pane. This command won&apos;t be sent.

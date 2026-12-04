@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { getSessionUserId } from "@/lib/session";
 import { discoverLocalSkills, discoverProjectSkills } from "@/lib/skill-discovery";
 
@@ -15,6 +16,9 @@ export async function GET(
 
   try {
     const localPath = req.nextUrl.searchParams.get("localPath");
+    if (localPath && !localHostFilesystemAllowedForRequest(req)) {
+      return NextResponse.json({ error: "Local skill browsing is only available on loopback" }, { status: 403 });
+    }
     const skills = localPath
       ? await discoverLocalSkills(localPath)
       : await discoverProjectSkills(work.directoryPath);

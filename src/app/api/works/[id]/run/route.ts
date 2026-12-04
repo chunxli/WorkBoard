@@ -6,6 +6,7 @@ import { runWorkSchema } from "@/lib/validation";
 import { copyWorkToNumberedSibling, readWorkPrompt } from "@/lib/work-files";
 import { createPendingWorkRun, executeWorkRun } from "@/lib/work-executor";
 import { getWorkRunQueueKey } from "@/lib/work-run-queue";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { findActiveRunConflicts } from "@/lib/run-access";
 import { RunStartInProgressError, withRunStartLock } from "@/lib/run-start-lock";
 
@@ -25,9 +26,14 @@ export async function POST(
 
   try {
     const result = await withRunStartLock([`work:${id}`], async () => {
-      const work = await prisma.work.findFirst({ where: { id, userId }, include: { sessionPair: true } });
+      const work = await prisma.work.findFirst({
+        where: { id, userId },
+        include: { sessionPair: true, sessionSlots: { select: { id: true }, take: 1 } },
+      });
       if (!work) throw new WorkStartError("Work not found", 404);
-      if (work.sessionPair) throw new WorkStartError("Use the paired Conversation to continue either Session.");
+      if (work.sessionPair || (work.sessionSlots?.length ?? 0) > 0) {
+        throw new WorkStartError("Use the multi-session Conversation to continue any Session.");
+      }
       if (work.status === "ARCHIVED") {
         throw new WorkStartError("Restore this Work before running it");
       }
@@ -46,6 +52,9 @@ export async function POST(
       let executionPath = work.directoryPath;
       let concurrencyMode = conflictingRuns.length > 0 ? "DIRECT_UNSAFE" : "DIRECT";
       if (conflictingRuns.length > 0 && parsed.data.conflictMode === "COPY_ON_CONFLICT") {
+        if (!localHostFilesystemAllowedForRequest(req)) {
+          throw new WorkStartError("Copying Work folders on conflict is only available on loopback", 403);
+        }
         executionPath = await copyWorkToNumberedSibling(work.directoryPath);
         concurrencyMode = "COPIED_ON_CONFLICT";
       }

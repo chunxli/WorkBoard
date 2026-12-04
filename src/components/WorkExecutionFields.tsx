@@ -1,6 +1,13 @@
 "use client";
 
+import { useState } from "react";
 import { CopilotModelOptions, CopilotModelStatus, useCopilotModelCatalog } from "@/components/CopilotModelOptions";
+import {
+  adaptContextTierForModel,
+  adaptReasoningEffortForModel,
+  findCatalogModelOption,
+  REASONING_EFFORT_LEVELS,
+} from "@/lib/copilot-model-catalog";
 import {
   BUILT_IN_EXECUTION_DEFAULTS,
   type ExecutionContextTier,
@@ -30,56 +37,85 @@ export default function WorkExecutionFields({
   value,
   onChange,
   keepCliFieldsEnabled = false,
+  hideRuntimeAndModel = false,
+  allowedEngines,
+  sharedModelCatalog,
 }: {
   value: WorkExecutionSettingsValue;
   onChange: (value: WorkExecutionSettingsValue) => void;
   keepCliFieldsEnabled?: boolean;
+  hideRuntimeAndModel?: boolean;
+  allowedEngines?: readonly WorkExecutionSettingsValue["defaultEngine"][];
+  sharedModelCatalog?: ReturnType<typeof useCopilotModelCatalog>;
 }) {
-  const modelCatalog = useCopilotModelCatalog();
+  const localCatalog = useCopilotModelCatalog();
+  const modelCatalog = sharedModelCatalog ?? localCatalog;
+  const [adjustmentNotice, setAdjustmentNotice] = useState<string | null>(null);
+  const engines = allowedEngines ?? (["CLI", "SDK", "CASEIQ"] as const);
   const caseIq = value.defaultEngine === "CASEIQ";
   const cli = value.defaultEngine !== "SDK" || keepCliFieldsEnabled;
+  const selectedModelOption = findCatalogModelOption(modelCatalog.catalog, value.model);
+  const effortCheck = adaptReasoningEffortForModel(modelCatalog.catalog, value.model, value.reasoningEffort);
+  const contextCheck = adaptContextTierForModel(modelCatalog.catalog, value.model, value.contextTier);
+  const supportedEfforts = selectedModelOption?.supportedReasoningEfforts;
+  const reasoningDisabledByModel =
+    selectedModelOption?.supportsReasoningEffort === false ||
+    (supportedEfforts !== undefined && supportedEfforts.length === 0);
+  const longContextUnsupported = selectedModelOption?.supportsLongContext === false;
 
   function update<Key extends keyof WorkExecutionSettingsValue>(
     key: Key,
     nextValue: WorkExecutionSettingsValue[Key]
   ) {
+    setAdjustmentNotice(null);
     onChange({ ...value, [key]: nextValue });
+  }
+
+  function handleModelChange(model: string) {
+    const adaptedEffort = adaptReasoningEffortForModel(modelCatalog.catalog, model, value.reasoningEffort);
+    const adaptedContext = adaptContextTierForModel(modelCatalog.catalog, model, value.contextTier);
+    const notes = [adaptedEffort.reason, adaptedContext.reason].filter(Boolean);
+    setAdjustmentNotice(notes.length > 0 ? notes.join(" ") : null);
+    onChange({
+      ...value,
+      model,
+      fallbackModel: !model || value.fallbackModel === model ? "" : value.fallbackModel,
+      reasoningEffort: adaptedEffort.effort,
+      contextTier: adaptedContext.contextTier,
+    });
   }
 
   return (
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      <label className="text-xs text-neutral-400">
-        Runtime
-        <select
-          aria-label="Work runtime"
-          value={value.defaultEngine}
-          onChange={(event) => update("defaultEngine", event.target.value as WorkExecutionSettingsValue["defaultEngine"])}
-          className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
-        >
-          <option value="CLI">Copilot CLI</option>
-          <option value="SDK">Copilot SDK</option>
-          <option value="CASEIQ">CaseIQ</option>
-        </select>
-      </label>
+      {!hideRuntimeAndModel && (
+        <>
+          <label className="text-xs text-neutral-400">
+            Runtime
+            <select
+              aria-label="Work runtime"
+              value={value.defaultEngine}
+              onChange={(event) => update("defaultEngine", event.target.value as WorkExecutionSettingsValue["defaultEngine"])}
+              className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
+            >
+              {engines.includes("CLI") && <option value="CLI">Copilot CLI</option>}
+              {engines.includes("SDK") && <option value="SDK">Copilot SDK</option>}
+              {engines.includes("CASEIQ") && <option value="CASEIQ">CaseIQ</option>}
+            </select>
+          </label>
 
-      <label className="text-xs text-neutral-400">
-        Model
-        <select
-          value={value.model}
-          onChange={(event) => {
-            const model = event.target.value;
-            onChange({
-              ...value,
-              model,
-              fallbackModel: !model || value.fallbackModel === model ? "" : value.fallbackModel,
-            });
-          }}
-          className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
-        >
-          <option value="">{caseIq ? "Auto (CaseIQ default)" : "Auto"}</option>
-          <CopilotModelOptions catalog={modelCatalog.catalog} value={value.model} />
-        </select>
-      </label>
+          <label className="text-xs text-neutral-400">
+            Model
+            <select
+              value={value.model}
+              onChange={(event) => handleModelChange(event.target.value)}
+              className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
+            >
+              <option value="">{caseIq ? "Auto (CaseIQ default)" : "Auto"}</option>
+              <CopilotModelOptions catalog={modelCatalog.catalog} value={value.model} />
+            </select>
+          </label>
+        </>
+      )}
 
       <label className={`text-xs ${cli ? "text-neutral-400" : "text-neutral-600"}`}>
         Fallback model{value.defaultEngine === "SDK" ? " (CLI only)" : ""}
@@ -115,21 +151,30 @@ export default function WorkExecutionFields({
         >
           <option value="">Default</option>
           <option value="default">default</option>
-          <option value="long_context">long_context</option>
+          <option value="long_context" disabled={longContextUnsupported}>
+            long_context{longContextUnsupported ? ` (unsupported by ${value.model})` : ""}
+          </option>
         </select>
       </label>
 
       <label className="text-xs text-neutral-400">
-        Think effort
+        Think effort{supportedEfforts?.length ? ` (max: ${supportedEfforts.at(-1)})` : ""}
         <select
           value={value.reasoningEffort}
           onChange={(event) => update("reasoningEffort", event.target.value as ExecutionReasoningEffort)}
           className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
         >
           <option value="">Default</option>
-          {(["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const).map(
-            (effort) => <option key={effort} value={effort}>{effort}</option>
-          )}
+          {REASONING_EFFORT_LEVELS.map((effort) => {
+            const unsupported =
+              reasoningDisabledByModel ||
+              (supportedEfforts !== undefined && !supportedEfforts.includes(effort));
+            return (
+              <option key={effort} value={effort} disabled={unsupported}>
+                {effort}{unsupported ? " (unsupported)" : ""}
+              </option>
+            );
+          })}
         </select>
       </label>
 
@@ -197,6 +242,32 @@ export default function WorkExecutionFields({
           />
         </div>
       </label>
+      {(effortCheck.adjusted || contextCheck.adjusted) && (
+        <div role="status" className="col-span-full flex flex-wrap items-center gap-2 rounded-md border border-amber-800/60 bg-amber-950/30 px-3 py-2 text-xs text-amber-300">
+          <span>
+            {[effortCheck.reason, contextCheck.reason].filter(Boolean).join(" ")}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAdjustmentNotice(null);
+              onChange({
+                ...value,
+                reasoningEffort: effortCheck.effort,
+                contextTier: contextCheck.contextTier,
+              });
+            }}
+            className="rounded border border-amber-700/70 bg-amber-900/40 px-2 py-0.5 font-semibold text-amber-200 hover:bg-amber-900/70"
+          >
+            Apply compatible settings
+          </button>
+        </div>
+      )}
+      {adjustmentNotice && !effortCheck.adjusted && !contextCheck.adjusted && (
+        <p role="status" className="col-span-full text-xs text-emerald-400">
+          {adjustmentNotice}
+        </p>
+      )}
       <CopilotModelStatus {...modelCatalog} selected={[value.model, value.fallbackModel]} />
     </div>
   );

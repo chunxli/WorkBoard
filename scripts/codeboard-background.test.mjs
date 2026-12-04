@@ -243,7 +243,7 @@ describe("background autostart lifecycle", () => {
     };
     const f = fixture({ environment });
     await runBackground("start", f.options);
-    expect(f.children[0].args).not.toContain("-H");
+    expect(f.children[0].args).toEqual(expect.arrayContaining(["-H", "127.0.0.1"]));
     expect(f.children[0].spawnOptions.env).toMatchObject(environment);
     expect(readFileSync(f.pidFile, "utf8") + f.messages.join("\n"))
       .not.toMatch(/fixture-client|fixture-entra-secret|fixture-auth-secret|fixture-github-token/);

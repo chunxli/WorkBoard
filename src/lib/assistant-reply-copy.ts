@@ -208,6 +208,29 @@ function sanitizeClonedMarkdownTree(markdownRoot: HTMLElement): HTMLElement {
     }
   });
 
+  clone.querySelectorAll("img").forEach((img) => {
+    const rawSrc = (img.getAttribute("src") ?? "").trim();
+    if (/^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(rawSrc)) {
+      return;
+    }
+    const alt = img.getAttribute("alt")?.trim();
+    if (alt) {
+      img.replaceWith(clone.ownerDocument.createTextNode(alt));
+    } else {
+      img.remove();
+    }
+  });
+
+  clone.querySelectorAll("a").forEach((anchor) => {
+    const rawHref = (anchor.getAttribute("href") ?? "").trim();
+    if (/^(?:https?:\/\/|mailto:|#)/i.test(rawHref)) {
+      anchor.removeAttribute("target");
+      anchor.removeAttribute("rel");
+      return;
+    }
+    anchor.replaceWith(...Array.from(anchor.childNodes));
+  });
+
   const cleanElements = [clone, ...Array.from(clone.querySelectorAll<HTMLElement>("*"))];
   for (const el of cleanElements) {
     for (const attr of INTERNAL_ATTRIBUTES) {

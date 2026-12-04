@@ -2,7 +2,12 @@ import { appendFile, mkdir, mkdtemp, rename, rm, utimes, writeFile } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { normalizeConversationEvent, readSessionConversationPage } from "./session-conversation";
+import {
+  normalizeConversationEvent,
+  readSessionConversationPage,
+  redactSensitiveToolOutput,
+} from "./session-conversation";
+import { captureDirectorySnapshot, isSensitiveSnapshotPath } from "./directory-snapshot";
 
 const directories: string[] = [];
 const sessionId = "12345678-1234-4234-8234-123456789abc";
@@ -222,5 +227,45 @@ describe("session conversation history", () => {
       messageId: "transport-message-id",
       text: "Steered instruction",
     });
+  });
+
+  it("redacts bearer tokens, PATs, and secret JSON fields in tool completion outputs", () => {
+    const raw =
+      'Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload and ghp_1234567890abcdefghijklmnopqrstuvwx and {"access_token":"top-secret-value"}';
+    const scrubbed = redactSensitiveToolOutput(raw);
+    expect(scrubbed).not.toContain("secretpayload");
+    expect(scrubbed).not.toContain("ghp_1234567890");
+    expect(scrubbed).not.toContain("top-secret-value");
+    expect(
+      normalizeConversationEvent(
+        {
+          type: "tool.execution_complete",
+          data: { toolCallId: "call-sec", success: true, result: { content: raw } },
+        },
+        "source",
+        3,
+      )?.text,
+    ).toBe(scrubbed);
+  });
+
+  it("hashes sensitive files in directory snapshots without capturing their raw secret plaintext", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "workboard-snapshot-sec-"));
+    directories.push(dir);
+    await writeFile(path.join(dir, ".env"), "AUTH_SECRET=super-secret-token\n", "utf8");
+    await writeFile(path.join(dir, ".env.example"), "AUTH_SECRET=\n", "utf8");
+    await writeFile(path.join(dir, "cert.key"), "-----BEGIN PRIVATE KEY-----\n", "utf8");
+    await writeFile(path.join(dir, "README.md"), "# Safe readme\n", "utf8");
+
+    expect(isSensitiveSnapshotPath(".env")).toBe(true);
+    expect(isSensitiveSnapshotPath(".env.local")).toBe(true);
+    expect(isSensitiveSnapshotPath(".env.example")).toBe(false);
+    expect(isSensitiveSnapshotPath("keys/server.pem")).toBe(true);
+
+    const snapshot = await captureDirectorySnapshot(dir);
+    expect(snapshot.entries[".env"]?.sha256).toBeTruthy();
+    expect(snapshot.entries[".env"]?.text).toBeUndefined();
+    expect(snapshot.entries["cert.key"]?.text).toBeUndefined();
+    expect(snapshot.entries[".env.example"]?.text).toBe("AUTH_SECRET=\n");
+    expect(snapshot.entries["README.md"]?.text).toBe("# Safe readme\n");
   });
 });

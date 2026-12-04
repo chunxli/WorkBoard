@@ -16,11 +16,10 @@ import { stopOwnedProcess } from "./owned-process.mjs";
 import { nativeMcpPermissionRules } from "./native-mcp-permissions.mjs";
 import { connectCaseIqSharedOAuth } from "./native-shared-oauth.mjs";
 import {
-  DEFAULT_SUPPORTIQ_URL,
-  DEFAULT_TSE_TENANT_ID,
-  DEFAULT_WAM_CLIENT_ID,
   findMsalNodeRuntimePath,
+  resolveSupportIqBridgeConfig,
   selectTseWamAccount,
+  validateSupportIqEndpoint,
 } from "./supportiq-mcp-bridge.mjs";
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -363,10 +362,12 @@ async function stageAuthenticationObserver(request, binding) {
 
 async function hasCachedTseWamAccount({
   msalRuntime,
-  clientId = process.env.SUPPORTIQ_CLIENT_ID?.trim() || DEFAULT_WAM_CLIENT_ID,
-  tenantId = process.env.SUPPORTIQ_TENANT_ID?.trim() || DEFAULT_TSE_TENANT_ID,
+  clientId = resolveSupportIqBridgeConfig().clientId,
+  tenantId = resolveSupportIqBridgeConfig().tenantId,
+  accountDomain = resolveSupportIqBridgeConfig().accountDomain,
 } = {}) {
   try {
+    if (!clientId || (!tenantId && !accountDomain)) return false;
     let runtime = msalRuntime;
     if (!runtime) {
       const runtimePath = findMsalNodeRuntimePath();
@@ -382,7 +383,7 @@ async function hasCachedTseWamAccount({
           clearTimeout(timeout);
           try {
             result.CheckError();
-            resolve(selectTseWamAccount(result.accounts ?? [], { tenantId }) !== null);
+            resolve(selectTseWamAccount(result.accounts ?? [], { tenantId, accountDomain }) !== null);
           } catch {
             resolve(false);
           }
@@ -405,6 +406,10 @@ async function hasCachedTseWamAccount({
  *   bridgeScriptPath?: string;
  *   nodeExecutable?: string;
  *   msalRuntime?: any;
+ *   clientId?: string;
+ *   tenantId?: string;
+ *   accountDomain?: string;
+ *   allowedHosts?: string[];
  *   forceEnable?: boolean;
  * }} [options]
  */
@@ -416,6 +421,10 @@ export async function applyCaseIqSupportIqWamBridge(
     bridgeScriptPath = fileURLToPath(new URL("./supportiq-mcp-bridge.mjs", import.meta.url)),
     nodeExecutable = process.execPath,
     msalRuntime = null,
+    clientId,
+    tenantId,
+    accountDomain,
+    allowedHosts,
     forceEnable = false,
   } = {},
 ) {
@@ -423,8 +432,19 @@ export async function applyCaseIqSupportIqWamBridge(
   if (process.env.NODE_ENV === "test" && !forceEnable && process.env.WORKBOARD_ENABLE_TEST_WAM_BRIDGE !== "1") {
     return invocation;
   }
-  if (!await hasCachedTseWamAccount({ msalRuntime })) return invocation;
+  const bridgeConfig = resolveSupportIqBridgeConfig();
+  if (
+    !(await hasCachedTseWamAccount({
+      msalRuntime,
+      clientId: clientId ?? bridgeConfig.clientId,
+      tenantId: tenantId ?? bridgeConfig.tenantId,
+      accountDomain: accountDomain ?? bridgeConfig.accountDomain,
+    }))
+  ) {
+    return invocation;
+  }
 
+  const effectiveAllowedHosts = allowedHosts ?? bridgeConfig.allowedHosts;
   const nextArgs = [...invocation.nativeArguments];
   let stagedCount = 0;
   for (let index = 0; index < nextArgs.length; index++) {
@@ -452,11 +472,21 @@ export async function applyCaseIqSupportIqWamBridge(
     const serverType = typeof server.type === "string" ? server.type.trim().toLowerCase() : "";
     if (serverType !== "http" && serverType !== "sse") continue;
 
+    const rawUrl = typeof server.url === "string" && server.url.trim() ? server.url.trim() : bridgeConfig.endpoint;
+    let verifiedUrl;
+    try {
+      verifiedUrl = validateSupportIqEndpoint(rawUrl, {
+        allowedHosts: effectiveAllowedHosts,
+        requireAllowlist: effectiveAllowedHosts.length > 0 || !forceEnable,
+      });
+    } catch {
+      continue;
+    }
+
     const tools =
       Array.isArray(server.tools) && server.tools.every((item) => typeof item === "string")
         ? server.tools
         : ["*"];
-    const url = typeof server.url === "string" && server.url.trim() ? server.url.trim() : DEFAULT_SUPPORTIQ_URL;
     const timeout =
       typeof server.timeout === "number" && Number.isFinite(server.timeout) && server.timeout > 0
         ? server.timeout
@@ -476,7 +506,12 @@ export async function applyCaseIqSupportIqWamBridge(
           args: [bridgeScriptPath],
           tools,
           timeout,
-          ...(url !== DEFAULT_SUPPORTIQ_URL ? { env: { SUPPORTIQ_MCP_URL: url } } : {}),
+          env: {
+            SUPPORTIQ_MCP_URL: verifiedUrl,
+            ...(effectiveAllowedHosts.length > 0
+              ? { SUPPORTIQ_ALLOWED_HOSTS: effectiveAllowedHosts.join(",") }
+              : {}),
+          },
         },
       },
     });

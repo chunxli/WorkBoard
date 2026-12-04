@@ -1,8 +1,9 @@
 import type { ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { BUILT_IN_EXECUTION_DEFAULTS } from "@/lib/execution-defaults";
+import { BUILT_IN_EXECUTION_DEFAULTS, newWorkExecutionSettingsValue } from "@/lib/execution-defaults";
 import WorkBoard from "./WorkBoard";
+import WorkLaunchSessionsEditor from "./WorkLaunchSessionsEditor";
 
 const mocks = vi.hoisted(() => ({
   files: [] as { id: string; file: File; thumbnail: string | null; progress: number }[],
@@ -32,7 +33,7 @@ describe("New Work Prompt attachment controls", () => {
     expect(markup).toContain(`value="${defaultEngine}" selected=""`);
     expect(markup).not.toContain("Fallback model (CLI)");
   });
-  it("offers a multi-file picker, paste/drop guidance and all three create actions", () => {
+  it("offers a multi-file picker, paste/drop guidance and ordered create actions with accented paired launch second from right", () => {
     const markup = render();
     expect(markup).toContain('aria-label="Choose message attachments"');
     expect(markup).toContain('type="file" multiple=""');
@@ -40,7 +41,12 @@ describe("New Work Prompt attachment controls", () => {
     expect(markup).toContain("Paste images, drop files");
     expect(markup).toContain("Create only");
     expect(markup).toContain("Create &amp; Open Terminal");
+    expect(markup).toContain("Create &amp; Run Both (CLI + CaseIQ)");
     expect(markup).toContain("Create &amp; Run");
+    expect(markup).toMatch(/<button[^>]*value="create"[^>]*class="[^"]*\border-1\b/);
+    expect(markup).toMatch(/<button[^>]*value="terminal"[^>]*class="[^"]*\border-2\b/);
+    expect(markup).toMatch(/<button[^>]*value="paired"[^>]*class="[^"]*\bui-paired-button\b[^"]*\border-3\b/);
+    expect(markup).toMatch(/<button[^>]*value="run"[^>]*class="[^"]*\border-4\b/);
     expect(markup).toContain("Interactive Terminal receives file paths");
     expect(markup.match(/<textarea[^>]*id="work-prompt"[^>]*>/)?.[0]).toContain("required");
   });
@@ -115,5 +121,36 @@ describe("Work Card quick renaming", () => {
     expect(markup).toContain("group relative flex min-h-56 min-w-0 flex-col");
     expect(markup).toContain("line-clamp-2 min-w-0 flex-1 break-words");
     expect(markup).toContain(`aria-label="Rename ${name}"`);
+  });
+
+  it("renders multi-session launch controls and enforces the 5-session maximum", () => {
+    const defaultBoard = render();
+    expect(defaultBoard).toContain("1 / 5");
+    expect(defaultBoard).toContain("Add Copilot CLI");
+    expect(defaultBoard).toContain("Add CaseIQ");
+
+    const base = newWorkExecutionSettingsValue(BUILT_IN_EXECUTION_DEFAULTS);
+    const fiveSessions = [
+      { id: "s1", label: "", settings: { ...base, defaultEngine: "CLI" as const, model: "gpt-5.4", reasoningEffort: "high" as const } },
+      { id: "s2", label: "", settings: { ...base, defaultEngine: "CLI" as const, model: "claude-sonnet-4" } },
+      { id: "s3", label: "", settings: { ...base, defaultEngine: "CASEIQ" as const, model: "claude-opus-4.6" } },
+      { id: "s4", label: "", settings: { ...base, defaultEngine: "CASEIQ" as const } },
+      { id: "s5", label: "", settings: { ...base, defaultEngine: "CLI" as const } },
+    ];
+    const editorMarkup = renderToStaticMarkup(
+      <WorkLaunchSessionsEditor
+        sessions={fiveSessions}
+        defaultSettings={base}
+        canMultiSession
+        disabled={false}
+        onChange={() => {}}
+      />,
+    );
+    expect(editorMarkup).toContain("5 / 5");
+    expect(editorMarkup).toContain("3 Copilot CLI + 2 CaseIQ");
+    expect(editorMarkup).toContain("effort: high");
+    expect(editorMarkup).toMatch(/<button[^>]*disabled=""[^>]*>.*Add Copilot CLI/);
+    expect(editorMarkup).toMatch(/<button[^>]*disabled=""[^>]*>.*Add CaseIQ/);
+    expect(editorMarkup).not.toContain("Copilot SDK");
   });
 });

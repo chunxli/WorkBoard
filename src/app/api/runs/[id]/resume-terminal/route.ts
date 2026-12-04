@@ -20,7 +20,13 @@ export async function POST(
   if (req.headers.get("origin") && req.headers.get("origin") !== req.nextUrl.origin) {
     return NextResponse.json({ error: "Cross-origin terminal resume is not allowed." }, { status: 403 });
   }
-  if (!localTerminalAvailable(req.nextUrl.hostname)) {
+  if (
+    !localTerminalAvailable(
+      req.headers.get("host") ?? req.nextUrl.hostname,
+      process.env,
+      req.headers.get("x-forwarded-host"),
+    )
+  ) {
     return NextResponse.json(
       { error: "Local terminal launch is only available from this Windows host" },
       { status: 403 }

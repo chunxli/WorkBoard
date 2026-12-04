@@ -10,7 +10,10 @@ vi.mock("@/lib/session", () => ({ getSessionUserId: services.user }));
 vi.mock("@/lib/prisma", () => ({ prisma: { run: { findFirst: services.query } } }));
 vi.mock("@/lib/run-status", () => ({ getRunStatusSnapshot: services.observe }));
 vi.mock("@/lib/caseiq-startup-state", () => ({ getCaseIqStartup: services.startup }));
-vi.mock("@/lib/run-artifacts", () => ({ readRunLogTail: services.log }));
+vi.mock("@/lib/run-artifacts", () => ({
+  assertSafeRunFilePath: async (file: string) => file,
+  readRunLogTail: services.log,
+}));
 vi.mock("@/lib/git-safety", () => ({ getRunDiff: services.diff }));
 vi.mock("node:fs/promises", () => ({ readFile: services.readFile }));
 

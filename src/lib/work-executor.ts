@@ -24,6 +24,7 @@ import {
 } from "@/lib/caseiq-run-lifecycle";
 import { ensurePrivateRuntimeDirectory } from "@/lib/caseiq-integration";
 import { matchesPairedWorkspace, verifyPairedRunDirectory, writePairedWorkspaceInstructions, WorkPairError } from "@/lib/work-pair-directories";
+import { resolveWorkSessionSlots } from "@/lib/work-session-pair";
 import { readNativeSessionBindingSync } from "@/lib/native-session-bindings";
 import { getManagedSessionController } from "@/lib/managed-session-controller";
 import {
@@ -53,6 +54,8 @@ import {
   serializeCopilotTokenUsage,
   subtractCopilotTokenUsage,
 } from "@/lib/copilot-session-insights";
+import { adaptContextTierForModel, adaptReasoningEffortForModel } from "@/lib/copilot-model-catalog";
+import { getCachedCopilotModelCatalog } from "@/lib/copilot-models";
 
 export async function createPendingWorkRun(options: {
   workId: string;
@@ -249,15 +252,18 @@ async function waitForQueuedParent(run: { id: string; resumedFromRunId: string |
 export async function executeWorkRun(runId: string): Promise<void> {
   const run = await prisma.run.findUniqueOrThrow({
     where: { id: runId },
-    include: { work: { include: { sessionPair: true } }, experimentVariant: { include: { experiment: true } } },
+    include: {
+      work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+      experimentVariant: { include: { experiment: true } },
+    },
   });
   const work = run.work;
   if (!work) throw new Error(`Work run ${run.id} has no Work`);
 
-  const pair = work.sessionPair ?? null;
+  const sessionSlots = resolveWorkSessionSlots(work);
   let artifactRoot: string;
   try {
-    if (pair && (run.hostname !== hostname() || work.hostname !== hostname() || run.promptSnapshot === null ||
+    if (sessionSlots && (run.hostname !== hostname() || work.hostname !== hostname() || run.promptSnapshot === null ||
         run.taskId || run.experimentVariantId || !["WORK", "FOLLOW_UP"].includes(run.trigger))) {
       throw new WorkPairError("The paired Run does not match this host or managed Work.");
     }
@@ -271,7 +277,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
     });
     return;
   }
-  const paired = Boolean(pair);
+  const paired = Boolean(sessionSlots);
   const executionPath = run.executionPath ?? work.directoryPath;
   const prompt = run.promptSnapshot ?? work.promptCache;
   const attachments = parseWorkAttachments(run.attachmentsJson);
@@ -422,10 +428,10 @@ export async function executeWorkRun(runId: string): Promise<void> {
 
     if (run.resumedFromRunId) {
       preparation?.report({ phase: "resume" });
-      if (pair) {
+      if (sessionSlots) {
         const parent = await prisma.run.findUnique({ where: { id: run.resumedFromRunId } });
         if (!parent || parent.workId !== work.id || parent.hostname !== hostname() ||
-            parent.copilotSessionId !== sessionId || !matchesPairedWorkspace({ ...work, sessionPair: pair }, parent)) {
+            parent.copilotSessionId !== sessionId || !matchesPairedWorkspace(work, parent)) {
           throw new WorkPairError("The paired Follow Up no longer has its original parent Run. No Prompt was sent.");
         }
         await verifyPairedRunDirectory(work, parent);
@@ -512,7 +518,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
       return;
     }
 
-    if (pair) await verifyPairedRunDirectory(work, run);
+    if (sessionSlots) await verifyPairedRunDirectory(work, run);
     const messageAttachments = await runtimeWorkAttachments(work, attachments);
     const pairedWorkspace = paired
       ? await writePairedWorkspaceInstructions(work.directoryPath, artifactRoot, run.id, ensurePrivateRuntimeDirectory)
@@ -526,6 +532,12 @@ export async function executeWorkRun(runId: string): Promise<void> {
       await finishCaseIqPreparationStop(caseIqPreparationStop);
       return;
     }
+    const cachedCatalog = getCachedCopilotModelCatalog();
+    const adaptedEffort = adaptReasoningEffortForModel(cachedCatalog, run.model, run.reasoningEffort);
+    const adaptedContext = adaptContextTierForModel(cachedCatalog, run.model, run.contextTier);
+    const effectiveReasoningEffort = adaptedEffort.effort || null;
+    const effectiveContextTier = adaptedContext.contextTier || null;
+
     // The runner registers its cancellation control synchronously, with no await between owners.
     releaseCaseIqPreparation?.();
     const result =
@@ -538,7 +550,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
             attachmentPaths: messageAttachments.map((attachment) => attachment.path),
             resumeSession: Boolean(run.resumedFromRunId),
             agent: run.agent, model: run.model, fallbackModel: run.fallbackModel,
-            contextTier: run.contextTier, reasoningEffort: run.reasoningEffort,
+            contextTier: effectiveContextTier, reasoningEffort: effectiveReasoningEffort,
             ...resolveWorkCliOutputOptions("json"), timeoutSeconds,
             stdoutLogPath: artifactPaths.stdout, stderrLogPath: artifactPaths.stderr, onSpawn,
             onVersion: async (version) => {
@@ -555,8 +567,9 @@ export async function executeWorkRun(runId: string): Promise<void> {
             attachments: messageAttachments,
             resumeSession: Boolean(run.resumedFromRunId),
             model: run.model,
-            contextTier: run.contextTier,
-            reasoningEffort: run.reasoningEffort,
+            contextTier: effectiveContextTier,
+            reasoningEffort: effectiveReasoningEffort,
+            permissionMode: run.permissionMode === "full" ? "full" : "default",
             timeoutSeconds,
             stdoutLogPath: artifactPaths.stdout,
             stderrLogPath: artifactPaths.stderr,
@@ -573,8 +586,8 @@ export async function executeWorkRun(runId: string): Promise<void> {
             agent: run.agent,
             model: run.model,
             fallbackModel: run.fallbackModel,
-            contextTier: run.contextTier,
-            reasoningEffort: run.reasoningEffort,
+            contextTier: effectiveContextTier,
+            reasoningEffort: effectiveReasoningEffort,
             permissionMode: run.permissionMode === "full" ? "full" : "default",
             ...resolveWorkCliOutputOptions(outputFormat),
             timeoutSeconds,
@@ -591,7 +604,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
         );
     const usageData = serializeCopilotTokenUsage(usage);
 
-    if (pair) await verifyPairedRunDirectory(work, run);
+    if (sessionSlots) await verifyPairedRunDirectory(work, run);
     const sourceDiff = await captureRunSourceDiff({
       executionPath,
       workDirectory: artifactRoot,
@@ -710,7 +723,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
     const finishedAt = new Date();
     const publishFailureArtifacts = async (beforeLaunch = false) => {
       try {
-        if (pair) await verifyPairedRunDirectory(work, run);
+        if (sessionSlots) await verifyPairedRunDirectory(work, run);
         const { afterGitTree, diff } = beforeLaunch ? { afterGitTree: null, diff: "" }
           : await captureRunSourceDiff({ executionPath, workDirectory: artifactRoot,
             runId: run.id, beforeGitTree: beforeTree }).catch(() => ({ afterGitTree: null, diff: "" }));
@@ -823,7 +836,10 @@ export async function refreshExperimentStatus(
   });
 }
 
-const cancellationRelations = { work: { include: { sessionPair: true } }, experimentVariant: true } satisfies Prisma.RunInclude;
+const cancellationRelations = {
+  work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+  experimentVariant: true,
+} satisfies Prisma.RunInclude;
 type CancellationRun = Prisma.RunGetPayload<{ include: typeof cancellationRelations }>;
 
 export async function cancelPendingCaseIqWorkRun(runId: string, message: string): Promise<boolean> {

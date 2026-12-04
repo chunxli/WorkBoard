@@ -9,8 +9,16 @@ import {
   createWamTseTokenProvider,
   extractSseEvents,
   selectTseWamAccount,
+  validateSupportIqEndpoint,
 } from "../../scripts/supportiq-mcp-bridge.mjs";
 import { applyCaseIqSupportIqWamBridge } from "../../scripts/caseiq-native-delegate.mjs";
+
+const SYNTHETIC_TSE_TENANT = "00000000-0000-4000-8000-000000000001";
+const SYNTHETIC_CORP_TENANT = "00000000-0000-4000-8000-000000000002";
+const SYNTHETIC_CLIENT_ID = "00000000-0000-4000-8000-000000000003";
+const SYNTHETIC_SCOPE = "00000000-0000-4000-8000-000000000004/.default";
+const SYNTHETIC_DOMAIN = "tse.example.test";
+const SYNTHETIC_ENDPOINT = "https://supportiq.example.test/v2/supportiq/mcp";
 
 const cleanupDirs: string[] = [];
 
@@ -19,22 +27,56 @@ afterEach(async () => {
 });
 
 describe("SupportIQ WAM TSE stdio MCP bridge", () => {
+  it("enforces HTTPS and exact host allowlists on the SupportIQ endpoint before acquiring any token", () => {
+    expect(
+      validateSupportIqEndpoint(SYNTHETIC_ENDPOINT, {
+        allowedHosts: ["supportiq.example.test"],
+        requireAllowlist: true,
+      }),
+    ).toBe(SYNTHETIC_ENDPOINT);
+
+    expect(() =>
+      validateSupportIqEndpoint("http://supportiq.example.test/v2/supportiq/mcp", {
+        allowedHosts: ["supportiq.example.test"],
+        requireAllowlist: true,
+      }),
+    ).toThrow("HTTPS");
+
+    expect(() =>
+      validateSupportIqEndpoint("https://evil.example.net/v2/supportiq/mcp", {
+        allowedHosts: ["supportiq.example.test"],
+        requireAllowlist: true,
+      }),
+    ).toThrow("untrusted host");
+
+    expect(() =>
+      validateSupportIqEndpoint("https://user:pass@supportiq.example.test/v2/supportiq/mcp", {
+        allowedHosts: ["supportiq.example.test"],
+        requireAllowlist: true,
+      }),
+    ).toThrow("credentials");
+  });
+
   it("selects only the TSE tenant/domain account and never falls back to corp or personal accounts", () => {
     const accounts = [
-      { username: "user@outlook.com", realm: "9188040d-6c67-4c5b-b112-36a304b66dad", accountId: "msa" },
-      { username: "user@microsoft.com", realm: "72f988bf-86f1-41af-91ab-2d7cd011db47", accountId: "corp" },
+      { username: "user@personal.example.test", realm: "00000000-0000-4000-8000-000000000009", accountId: "msa" },
+      { username: "user@corp.example.test", realm: SYNTHETIC_CORP_TENANT, accountId: "corp" },
     ];
-    expect(selectTseWamAccount(accounts)).toBeNull();
+    expect(
+      selectTseWamAccount(accounts, { tenantId: SYNTHETIC_TSE_TENANT, accountDomain: SYNTHETIC_DOMAIN }),
+    ).toBeNull();
 
     const withTse = [
       ...accounts,
       {
-        username: "user@techsupport.microsoft.com",
-        realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3",
+        username: `user@${SYNTHETIC_DOMAIN}`,
+        realm: SYNTHETIC_TSE_TENANT,
         accountId: "tse",
       },
     ];
-    expect(selectTseWamAccount(withTse)).toMatchObject({ accountId: "tse" });
+    expect(
+      selectTseWamAccount(withTse, { tenantId: SYNTHETIC_TSE_TENANT, accountDomain: SYNTHETIC_DOMAIN }),
+    ).toMatchObject({ accountId: "tse" });
   });
 
   it("caches silent WAM TSE tokens and refreshes on expiry or explicit invalidation", async () => {
@@ -50,8 +92,8 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
         cb({
           CheckError() {},
           accounts: [
-            { username: "user@microsoft.com", realm: "72f988bf-86f1-41af-91ab-2d7cd011db47" },
-            { username: "user@techsupport.microsoft.com", realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3" },
+            { username: "user@corp.example.test", realm: SYNTHETIC_CORP_TENANT },
+            { username: `user@${SYNTHETIC_DOMAIN}`, realm: SYNTHETIC_TSE_TENANT },
           ],
         });
       },
@@ -65,14 +107,21 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       },
     };
 
-    const provider = createWamTseTokenProvider({ msalRuntime, now: () => clock });
+    const provider = createWamTseTokenProvider({
+      msalRuntime,
+      clientId: SYNTHETIC_CLIENT_ID,
+      tenantId: SYNTHETIC_TSE_TENANT,
+      scope: SYNTHETIC_SCOPE,
+      accountDomain: SYNTHETIC_DOMAIN,
+      now: () => clock,
+    });
     const [first, second] = await Promise.all([provider.getToken(), provider.getToken()]);
-    expect(first).toBe("tse-token-1-for-user@techsupport.microsoft.com");
+    expect(first).toBe(`tse-token-1-for-user@${SYNTHETIC_DOMAIN}`);
     expect(second).toBe(first);
     expect(calls).toBe(1);
 
     clock += 3400_000; // Within 5-minute refresh buffer -> acquires fresh token
-    expect(await provider.getToken()).toBe("tse-token-2-for-user@techsupport.microsoft.com");
+    expect(await provider.getToken()).toBe(`tse-token-2-for-user@${SYNTHETIC_DOMAIN}`);
     expect(calls).toBe(2);
   });
 
@@ -88,7 +137,7 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       DiscoverAccountsAsync(_clientId: string, _corr: string, cb: (res: unknown) => void) {
         cb({
           CheckError() {},
-          accounts: [{ username: "user@techsupport.microsoft.com", realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3" }],
+          accounts: [{ username: `user@${SYNTHETIC_DOMAIN}`, realm: SYNTHETIC_TSE_TENANT }],
         });
       },
       AcquireTokenSilentlyAsync(_params: unknown, _corr: string, _account: unknown, cb: (res: unknown) => void) {
@@ -102,7 +151,14 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       SignInInteractivelyAsync: signInSpy,
     };
 
-    const headlessProvider = createWamTseTokenProvider({ msalRuntime, interactive: false });
+    const headlessProvider = createWamTseTokenProvider({
+      msalRuntime,
+      clientId: SYNTHETIC_CLIENT_ID,
+      tenantId: SYNTHETIC_TSE_TENANT,
+      scope: SYNTHETIC_SCOPE,
+      accountDomain: SYNTHETIC_DOMAIN,
+      interactive: false,
+    });
     await expect(headlessProvider.getToken()).rejects.toThrow("Resume in Terminal");
     expect(interactiveSpy).not.toHaveBeenCalled();
     expect(signInSpy).not.toHaveBeenCalled();
@@ -119,7 +175,7 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       DiscoverAccountsAsync(_clientId: string, _corr: string, cb: (res: unknown) => void) {
         cb({
           CheckError() {},
-          accounts: [{ username: "user@techsupport.microsoft.com", realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3" }],
+          accounts: [{ username: `user@${SYNTHETIC_DOMAIN}`, realm: SYNTHETIC_TSE_TENANT }],
         });
       },
       AcquireTokenSilentlyAsync(_params: unknown, _corr: string, _account: unknown, cb: (res: unknown) => void) {
@@ -146,12 +202,19 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       },
     };
 
-    const renewalProvider = createWamTseTokenProvider({ msalRuntime: mfaRuntime, interactive: true });
+    const renewalProvider = createWamTseTokenProvider({
+      msalRuntime: mfaRuntime,
+      clientId: SYNTHETIC_CLIENT_ID,
+      tenantId: SYNTHETIC_TSE_TENANT,
+      scope: SYNTHETIC_SCOPE,
+      accountDomain: SYNTHETIC_DOMAIN,
+      interactive: true,
+    });
     expect(await renewalProvider.getToken()).toBe("interactive-tse-token-1");
     expect(interactiveCalls).toBe(1);
 
     // When no TSE account is signed in yet, uses SignInInteractivelyAsync and rejects non-TSE accounts.
-    let selectedAccount = { username: "user@microsoft.com", realm: "72f988bf-86f1-41af-91ab-2d7cd011db47" };
+    let selectedAccount = { username: "user@corp.example.test", realm: SYNTHETIC_CORP_TENANT };
     const newAccountRuntime = {
       AuthParameters: class {
         CreateAuthParameters() {}
@@ -177,10 +240,17 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       },
     };
 
-    const signInProvider = createWamTseTokenProvider({ msalRuntime: newAccountRuntime, interactive: true });
-    await expect(signInProvider.getToken()).rejects.toThrow("does not belong to the SupportIQ TSE tenant");
+    const signInProvider = createWamTseTokenProvider({
+      msalRuntime: newAccountRuntime,
+      clientId: SYNTHETIC_CLIENT_ID,
+      tenantId: SYNTHETIC_TSE_TENANT,
+      scope: SYNTHETIC_SCOPE,
+      accountDomain: SYNTHETIC_DOMAIN,
+      interactive: true,
+    });
+    await expect(signInProvider.getToken()).rejects.toThrow("does not belong to the configured SupportIQ TSE tenant");
 
-    selectedAccount = { username: "user@techsupport.microsoft.com", realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3" };
+    selectedAccount = { username: `user@${SYNTHETIC_DOMAIN}`, realm: SYNTHETIC_TSE_TENANT };
     expect(await signInProvider.getToken()).toBe("fresh-sign-in-token");
   });
 
@@ -229,7 +299,9 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
     });
 
     const session = createSupportIqBridgeSession({
-      endpoint: "https://api.support.microsoft.com/v2/supportiq/mcp",
+      endpoint: SYNTHETIC_ENDPOINT,
+      allowedHosts: ["supportiq.example.test"],
+      requireAllowlist: true,
       tokenProvider,
       fetchImpl: fetchImpl as unknown as typeof fetch,
       writeMessage: (msg: unknown) => emitted.push(msg),
@@ -266,7 +338,7 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
     expect(written).toMatch(/^Content-Length: \d+\r\n\r\n\{/);
   });
 
-  it("rewrites CaseIQ additional-mcp-config SupportIQ HTTP entries to the WAM TSE stdio bridge when a TSE WAM account is available", async () => {
+  it("rewrites CaseIQ additional-mcp-config SupportIQ HTTP entries to the WAM TSE stdio bridge only for verified HTTPS hosts", async () => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "workboard-caseiq-wam-"));
     cleanupDirs.push(tempDir);
     const channelConfigPath = path.join(tempDir, "mcp-config-channel.json");
@@ -276,7 +348,7 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
         mcpServers: {
           SupportIQ: {
             type: "http",
-            url: "https://api.support.microsoft.com/v2/supportiq/mcp",
+            url: SYNTHETIC_ENDPOINT,
             tools: ["case_get", "get_case_notes", "scope_resolve"],
           },
         },
@@ -289,8 +361,8 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
         cb({
           CheckError() {},
           accounts: [
-            { username: "user@microsoft.com", realm: "72f988bf-86f1-41af-91ab-2d7cd011db47" },
-            { username: "user@techsupport.microsoft.com", realm: "b4c546a4-7dac-46a6-a7dd-ed822a11efd3" },
+            { username: "user@corp.example.test", realm: SYNTHETIC_CORP_TENANT },
+            { username: `user@${SYNTHETIC_DOMAIN}`, realm: SYNTHETIC_TSE_TENANT },
           ],
         });
       },
@@ -299,7 +371,7 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       DiscoverAccountsAsync(_clientId: string, _corr: string, cb: (res: unknown) => void) {
         cb({
           CheckError() {},
-          accounts: [{ username: "user@microsoft.com", realm: "72f988bf-86f1-41af-91ab-2d7cd011db47" }],
+          accounts: [{ username: "user@corp.example.test", realm: SYNTHETIC_CORP_TENANT }],
         });
       },
     };
@@ -313,11 +385,20 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       ],
     };
 
+    const commonOpts = {
+      platform: "win32" as const,
+      clientId: SYNTHETIC_CLIENT_ID,
+      tenantId: SYNTHETIC_TSE_TENANT,
+      accountDomain: SYNTHETIC_DOMAIN,
+      allowedHosts: ["supportiq.example.test"],
+      forceEnable: true,
+    };
+
     // Skips when authenticationOnly is true
     const authOnly = await applyCaseIqSupportIqWamBridge(
       { authenticationOnly: true, requestDirectory: tempDir },
       baseInvocation,
-      { platform: "win32", msalRuntime: tseRuntime, forceEnable: true },
+      { ...commonOpts, msalRuntime: tseRuntime },
     );
     expect(authOnly.nativeArguments).toEqual(baseInvocation.nativeArguments);
 
@@ -325,20 +406,27 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
     const noTse = await applyCaseIqSupportIqWamBridge(
       { authenticationOnly: false, requestDirectory: tempDir },
       baseInvocation,
-      { platform: "win32", msalRuntime: corpOnlyRuntime, forceEnable: true },
+      { ...commonOpts, msalRuntime: corpOnlyRuntime },
     );
     expect(noTse.nativeArguments).toEqual(baseInvocation.nativeArguments);
 
-    // Rewrites to local WAM bridge when TSE account is present
+    // Skips when config URL points to an untrusted host
+    const untrustedSkip = await applyCaseIqSupportIqWamBridge(
+      { authenticationOnly: false, requestDirectory: tempDir },
+      baseInvocation,
+      { ...commonOpts, allowedHosts: ["other.example.test"], msalRuntime: tseRuntime },
+    );
+    expect(untrustedSkip.nativeArguments).toEqual(baseInvocation.nativeArguments);
+
+    // Rewrites to local WAM bridge when TSE account and verified host match
     const rewritten = await applyCaseIqSupportIqWamBridge(
       { authenticationOnly: false, requestDirectory: tempDir },
       baseInvocation,
       {
-        platform: "win32",
+        ...commonOpts,
         msalRuntime: tseRuntime,
         bridgeScriptPath: "C:\\bridge\\supportiq-mcp-bridge.mjs",
         nodeExecutable: "C:\\node\\node.exe",
-        forceEnable: true,
       },
     );
     expect(rewritten.nativeArguments[3]).not.toBe(`@${channelConfigPath}`);
@@ -350,6 +438,10 @@ describe("SupportIQ WAM TSE stdio MCP bridge", () => {
       args: ["C:\\bridge\\supportiq-mcp-bridge.mjs"],
       tools: ["case_get", "get_case_notes", "scope_resolve"],
       timeout: 120_000,
+      env: {
+        SUPPORTIQ_MCP_URL: SYNTHETIC_ENDPOINT,
+        SUPPORTIQ_ALLOWED_HOSTS: "supportiq.example.test",
+      },
     });
   });
 });

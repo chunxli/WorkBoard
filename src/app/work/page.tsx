@@ -26,11 +26,15 @@ export default async function WorkBoardPage() {
       orderBy: [{ position: "asc" }, { updatedAt: "desc" }],
       include: {
         sessionPair: { select: { workId: true } },
+        sessionSlots: {
+          orderBy: { position: "asc" },
+          select: { engine: true, model: true },
+        },
         _count: { select: { tasks: true } },
         runs: {
           where: { experimentVariantId: null },
           orderBy: { createdAt: "desc" },
-          take: 1,
+          take: 5,
           select: {
             id: true,
             taskId: true,
@@ -66,11 +70,19 @@ export default async function WorkBoardPage() {
   ]);
 
   const home = os.homedir();
-  const requestHost = (await headers()).get("host") ?? "";
-  const canUseLocalActions = localTerminalAvailable(requestHost);
+  const requestHeaders = await headers();
+  const requestHost = requestHeaders.get("host") ?? "";
+  const canUseLocalActions = localTerminalAvailable(
+    requestHost,
+    process.env,
+    requestHeaders.get("x-forwarded-host"),
+  );
   const localHostname = os.hostname();
   const workSummaries = await Promise.all(works.map(async (work) => {
-    const latestRun = work.runs[0] ?? null;
+    const slots = work.sessionSlots ?? [];
+    const isMultiSession = Boolean(work.sessionPair || slots.length > 0);
+    const activeRun = work.runs.find((candidate) => candidate.status === "RUNNING" || candidate.status === "PENDING") ?? null;
+    const latestRun = activeRun ?? work.runs[0] ?? null;
     let modelsUsed: string[] = [];
     try {
       const parsed = latestRun?.modelsUsed ? JSON.parse(latestRun.modelsUsed) : [];
@@ -80,13 +92,30 @@ export default async function WorkBoardPage() {
     } catch {
       modelsUsed = [];
     }
-    const latestModels = modelsUsed.length > 0
-      ? modelsUsed
-      : latestRun?.model
-        ? [latestRun.model]
-        : work.model
-          ? [work.model]
-          : [];
+    const slotModels = slots
+      .map((slot) => slot.model)
+      .filter((model): model is string => Boolean(model));
+    const latestModels = slotModels.length > 0
+      ? [...new Set(slotModels)]
+      : modelsUsed.length > 0
+        ? modelsUsed
+        : latestRun?.model
+          ? [latestRun.model]
+          : work.model
+            ? [work.model]
+            : [];
+    let sessionSummaryLabel: string | undefined;
+    if (slots.length > 0) {
+      const cliCount = slots.filter((slot) => slot.engine === "CLI").length;
+      const caseIqCount = slots.filter((slot) => slot.engine === "CASEIQ").length;
+      const breakdown = [
+        cliCount > 0 ? `${cliCount} CLI` : "",
+        caseIqCount > 0 ? `${caseIqCount} CaseIQ` : "",
+      ].filter(Boolean).join(" + ");
+      sessionSummaryLabel = `${slots.length} Sessions (${breakdown})`;
+    } else if (work.sessionPair) {
+      sessionSummaryLabel = "Copilot CLI + CaseIQ";
+    }
     const latestTokenUsage = latestRun && (
       latestRun.inputTokens !== null || latestRun.outputTokens !== null
     ) ? {
@@ -100,7 +129,7 @@ export default async function WorkBoardPage() {
     const runState = latestRun ? await getRunStatusSnapshot(latestRun) : null;
     let terminalResumeState: "ready" | "active" | "unavailable" = "unavailable";
     if (
-      !work.sessionPair && latestRun?.copilotSessionId &&
+      !isMultiSession && latestRun?.copilotSessionId &&
       canUseLocalActions &&
       (!latestRun.hostname || latestRun.hostname === localHostname) &&
       work.status !== "ARCHIVED"
@@ -112,7 +141,7 @@ export default async function WorkBoardPage() {
         id: latestRun.id,
         taskId: latestRun.taskId,
         status: latestRun.status,
-        work,
+        work: { directoryPath: work.directoryPath, sessionPair: work.sessionPair },
       })) {
         terminalResumeState = "ready";
       }
@@ -124,7 +153,8 @@ export default async function WorkBoardPage() {
       promptFileName: work.promptFileName,
       status: work.status,
       defaultEngine: work.defaultEngine,
-      paired: Boolean(work.sessionPair),
+      paired: isMultiSession,
+      sessionSummaryLabel,
       updatedAt: work.updatedAt.toISOString(),
       updatedAtLabel: work.updatedAt.toLocaleString("zh-CN", { hour12: false }),
       automationCount: work._count.tasks,

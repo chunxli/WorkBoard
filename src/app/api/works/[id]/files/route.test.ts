@@ -3,14 +3,25 @@ import { NextRequest } from "next/server";
 import { GET } from "./route";
 import { WorkDirectoryError } from "@/lib/work-directory-browser";
 
-const { user, workQuery, listing, preview } = vi.hoisted(() => ({
-  user: vi.fn(), workQuery: vi.fn(), listing: vi.fn(), preview: vi.fn(),
+const { user, workQuery, runQuery, listing, preview, sessionPreview, resolveWithin } = vi.hoisted(() => ({
+  user: vi.fn(),
+  workQuery: vi.fn(),
+  runQuery: vi.fn(),
+  listing: vi.fn(),
+  preview: vi.fn(),
+  sessionPreview: vi.fn(),
+  resolveWithin: vi.fn(),
 }));
 vi.mock("@/lib/session", () => ({ getSessionUserId: user }));
-vi.mock("@/lib/prisma", () => ({ prisma: { work: { findFirst: workQuery } } }));
+vi.mock("@/lib/prisma", () => ({
+  prisma: { work: { findFirst: workQuery }, run: { findFirst: runQuery } },
+}));
 vi.mock("@/lib/work-directory-browser", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/lib/work-directory-browser")>(),
-  listWorkDirectory: listing, previewWorkFile: preview,
+  listWorkDirectory: listing,
+  previewWorkFile: preview,
+  previewSessionArtifactFile: sessionPreview,
+  resolveRelativePathWithinRoot: resolveWithin,
 }));
 
 const request = (query = "") => GET(new NextRequest(`http://localhost/api/works/work-1/files${query}`), {
@@ -78,4 +89,39 @@ describe("owned Work file access", () => {
       expect(await response.text()).not.toContain("private absolute path");
     },
   );
+
+  it("resolves in-Work absolute target previews and rejects targets outside the Work directory", async () => {
+    workQuery.mockResolvedValue({ directoryPath: "C:\\owned\\work", hostname: null, sessionPair: null });
+    resolveWithin.mockResolvedValueOnce("copilot-cli/report.html");
+    preview.mockResolvedValueOnce(new Response("<h1>Report</h1>", { headers: { "Content-Type": "text/html" } }));
+
+    const ok = await request("?target=C%3A%2Fowned%2Fwork%2Fcopilot-cli%2Freport.html&open=1");
+    expect(ok.status).toBe(200);
+    expect(preview).toHaveBeenCalledWith("C:\\owned\\work", "copilot-cli/report.html");
+
+    resolveWithin.mockResolvedValueOnce(null);
+    const blocked = await request("?target=C%3A%2Foutside%2Fsecret.txt&open=1");
+    expect(blocked.status).toBe(403);
+  });
+
+  it("previews session-state files only when the session belongs to the owned Work", async () => {
+    const cliSid = "db2748f8-ea68-4bfe-98b1-50fce820bb0b";
+    const otherSid = "11111111-2222-4333-8444-555555555555";
+    workQuery.mockResolvedValue({
+      directoryPath: "C:\\owned\\work",
+      hostname: null,
+      sessionPair: { cliSessionId: cliSid, caseIqSessionId: "9b3ec276-fed7-463a-8024-2986f6af99f7" },
+    });
+    sessionPreview.mockResolvedValueOnce(new Response("<h1>Session Draft</h1>", { headers: { "Content-Type": "text/html" } }));
+
+    const allowed = await request(`?sessionId=${cliSid}&sessionFile=draft.html&open=1`);
+    expect(allowed.status).toBe(200);
+    expect(await allowed.text()).toBe("<h1>Session Draft</h1>");
+    expect(sessionPreview).toHaveBeenCalledOnce();
+
+    runQuery.mockResolvedValueOnce(null);
+    const denied = await request(`?sessionId=${otherSid}&sessionFile=draft.html&open=1`);
+    expect(denied.status).toBe(403);
+    expect(sessionPreview).toHaveBeenCalledOnce();
+  });
 });

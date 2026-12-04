@@ -51,11 +51,11 @@ describe("prompt templates", () => {
       ok: true,
       value: "Analyze ADO work items",
     });
-    expect(resolveSavedPromptDraft("Case 2603120040001234", "Analyze ADO work items", "append")).toEqual({
+    expect(resolveSavedPromptDraft("Case 1000000000000001", "Analyze ADO work items", "append")).toEqual({
       ok: true,
-      value: "Case 2603120040001234\n\nAnalyze ADO work items",
+      value: "Case 1000000000000001\n\nAnalyze ADO work items",
     });
-    expect(resolveSavedPromptDraft("Case 2603120040001234", "Analyze ADO work items", "replace")).toEqual({
+    expect(resolveSavedPromptDraft("Case 1000000000000001", "Analyze ADO work items", "replace")).toEqual({
       ok: true,
       value: "Analyze ADO work items",
     });

@@ -35,8 +35,8 @@ afterEach(async () => {
 describe("work capabilities helpers", () => {
   it("strips credentials, query strings, and fragments from MCP URLs", () => {
     expect(
-      sanitizeMcpUrl("https://user:super-secret@api.support.microsoft.com/supportiq/mcp?token=abc#frag"),
-    ).toBe("https://api.support.microsoft.com/supportiq/mcp");
+      sanitizeMcpUrl("https://user:super-secret@supportiq.example.test/supportiq/mcp?token=abc#frag"),
+    ).toBe("https://supportiq.example.test/supportiq/mcp");
   });
 
   it("summarizes stdio MCP commands without leaking flags or environment secrets", () => {
@@ -44,12 +44,12 @@ describe("work capabilities helpers", () => {
       summarizeStdioCommand(
         "C:\\Program Files\\nodejs\\node.exe",
         ["C:\\Users\\user\\.copilot\\mcp-bridges\\supportiq-mcp-bridge.mjs", "--api-key=secret"],
-        { API_SECRET: "top-secret" },
+        { API_SECRET: "top-secret", SUPPORTIQ_MCP_URL: "https://supportiq.example.test/supportiq/mcp" },
       ),
     ).toEqual({
       transport: "wam-bridge",
       transportLabel: "Windows WAM TSE Bridge",
-      targetSummary: "https://api.support.microsoft.com/supportiq/mcp (via supportiq-mcp-bridge.mjs)",
+      targetSummary: "https://supportiq.example.test/supportiq/mcp (via supportiq-mcp-bridge.mjs)",
     });
 
     const generic = summarizeStdioCommand(
@@ -128,7 +128,7 @@ describe("inspectWorkCapabilities", () => {
         mcpServers: {
           SupportIQ: {
             type: "http",
-            url: "https://api.support.microsoft.com/supportiq/mcp?secret=123",
+            url: "https://supportiq.example.test/supportiq/mcp?secret=123",
             headers: { Authorization: "Bearer secret-token" },
           },
           kusto: {
@@ -181,7 +181,7 @@ describe("inspectWorkCapabilities", () => {
       transport: "wam-bridge",
       transportLabel: "Windows WAM TSE Bridge",
       targetSummary:
-        "https://api.support.microsoft.com/supportiq/mcp (routed via supportiq-mcp-bridge.mjs)",
+        "https://supportiq.example.test/supportiq/mcp (routed via supportiq-mcp-bridge.mjs)",
       enabled: true,
     });
     const disabledMcp = result.mcpServers.find((item) => item.name === "disabled-from-settings");
@@ -218,7 +218,7 @@ describe("inspectWorkCapabilities", () => {
         mcpServers: {
           SupportIQ: {
             type: "http",
-            url: "https://api.support.microsoft.com/supportiq/mcp",
+            url: "https://supportiq.example.test/supportiq/mcp",
           },
         },
       }),

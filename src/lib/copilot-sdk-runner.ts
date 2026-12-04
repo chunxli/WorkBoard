@@ -31,6 +31,7 @@ import { resolveCopilotEntraConfig } from "@/lib/copilot-entra";
 import { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
 export { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
 import { getManagedRuntime, ManagedRuntime, registerManagedRuntime, unregisterManagedRuntime } from "@/lib/managed-runtime";
+import { redactSensitiveToolOutput, serializeRedactedSessionEvent } from "@/lib/secret-redaction";
 
 interface ManagedRunOptions {
   runId: string;
@@ -157,7 +158,9 @@ export function startCopilotCliControlledRun(
 }
 
 export function startCopilotSdkRun(
-  options: Omit<ManagedRunOptions, "runtime" | "fallbackModel" | "permissionMode" | "outputFormat">
+  options: Omit<ManagedRunOptions, "runtime" | "fallbackModel" | "permissionMode" | "outputFormat"> & {
+    permissionMode?: RunPermissionMode;
+  }
 ): Promise<ManagedRunResult> {
   return startManagedRun({ ...options, runtime: "sdk" });
 }
@@ -229,12 +232,18 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
   let pendingWrites = Promise.resolve();
   let completedResult: ManagedRunResult | null = null;
   const runtime = new ManagedRuntime(
-    options.sessionId, options.runtime === "sdk" || options.permissionMode === "full", Boolean(entra),
+    options.sessionId,
+    options.runtime === "sdk" || options.permissionMode === "full",
+    Boolean(entra),
+    {
+      workspaceRoot: options.workPath,
+      enforceWorkspaceBoundary: options.permissionMode !== "full",
+    },
   );
   registerManagedRuntime(options.runId, runtime);
 
   const appendEvent = (event: unknown) => {
-    const line = JSON.stringify(event);
+    const line = serializeRedactedSessionEvent(event);
     pendingWrites = pendingWrites.then(async () => {
       await appendFile(logPath, `${line}\n`).catch(() => {});
       await appendFile(options.stdoutLogPath, `${line}\n`).catch(() => {});
@@ -397,9 +406,10 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
       getManagedSessionController(options.runId)?.finish();
       const cancelled = cancelledRuns.has(options.runId);
       const exitCode = cancelled || timedOut || incomplete ? null : 0;
-      const finalOutput = (options.outputFormat ?? "text") === "json"
+      const rawFinalOutput = (options.outputFormat ?? "text") === "json"
         ? null
         : completion?.rootFinalOutput ?? lastAssistantOutput;
+      const finalOutput = rawFinalOutput ? redactSensitiveToolOutput(rawFinalOutput) : null;
       const result = emptyResult({
         exitCode,
         timedOut,

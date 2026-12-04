@@ -1,5 +1,6 @@
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
+import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON",
@@ -51,14 +52,23 @@ export async function createChildDirectory(
   if (!parentPath.trim()) {
     throw new LocalDirectoryError("Parent directory is required", "invalid_parent");
   }
+  if (isDisallowedUncPath(parentPath)) {
+    throw new LocalDirectoryError("UNC network paths are disabled by default", "invalid_parent");
+  }
   const name = validateFolderName(requestedName);
   const parent = path.resolve(parentPath.trim());
+  if (isProtectedHostSecretPath(parent)) {
+    throw new LocalDirectoryError("Cannot create folders inside protected host storage", "permission_denied");
+  }
   const parentInfo = await stat(parent).catch(() => null);
   if (!parentInfo?.isDirectory()) {
     throw new LocalDirectoryError("Parent directory does not exist", "invalid_parent");
   }
 
   const destination = path.join(parent, name);
+  if (isProtectedHostSecretPath(destination)) {
+    throw new LocalDirectoryError("This folder path is reserved by Work Board", "permission_denied");
+  }
   try {
     await mkdir(destination);
   } catch (error) {

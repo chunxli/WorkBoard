@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUserId } from "@/lib/session";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { createChildDirectory, LocalDirectoryError } from "@/lib/local-directory";
 
 const requestSchema = z.object({
@@ -11,6 +12,9 @@ const requestSchema = z.object({
 export async function POST(req: NextRequest) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (!localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json({ error: "Local folder creation is only available on loopback" }, { status: 403 });
+  }
 
   const parsed = requestSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {

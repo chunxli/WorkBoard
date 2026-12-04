@@ -14,7 +14,11 @@ export const dynamic = "force-dynamic";
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const postSchema = z.object({ action: z.literal("clean-credentials") }).strict();
 function local(request: NextRequest) {
-  return localTerminalAvailable(request.headers.get("host") ?? request.nextUrl.hostname);
+  return localTerminalAvailable(
+    request.headers.get("host") ?? request.nextUrl.hostname,
+    process.env,
+    request.headers.get("x-forwarded-host"),
+  );
 }
 async function status(userId: string, request: NextRequest, forceCredentialRefresh = false) {
   const isLocal = local(request);

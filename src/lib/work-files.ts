@@ -6,6 +6,7 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   stat,
@@ -13,6 +14,13 @@ import {
 } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
+import {
+  isDisallowedUncPath,
+  isPrivateRuntimePath,
+  isProtectedHostSecretPath,
+  stripWin32DevicePrefix,
+} from "@/lib/native-runtime-paths";
 
 const WORKBOARD_DIRECTORY = ".workboard";
 const INDEX_SCHEMA_VERSION = 1;
@@ -96,10 +104,21 @@ export function hashWorkContent(content: string): string {
 
 export function resolveWorkDirectory(directoryPath: string): string {
   const trimmed = directoryPath.trim();
-  if (!path.isAbsolute(trimmed)) {
+  if (/[\u0000\r\n]/.test(trimmed)) {
+    throw new WorkFileError("invalid_path", "Work directory contains invalid control characters");
+  }
+  if (isDisallowedUncPath(trimmed)) {
+    throw new WorkFileError("invalid_path", "UNC network paths are disabled by default");
+  }
+  const stripped = stripWin32DevicePrefix(trimmed);
+  if (!path.isAbsolute(stripped)) {
     throw new WorkFileError("invalid_path", "Work directory must be an absolute path");
   }
-  return path.resolve(/* turbopackIgnore: true */ trimmed);
+  const resolved = path.resolve(/* turbopackIgnore: true */ stripped);
+  if (isProtectedHostSecretPath(resolved)) {
+    throw new WorkFileError("invalid_path", "Protected host secret directories cannot be used as a Work directory");
+  }
+  return resolved;
 }
 
 export function canonicalizeWorkPath(directoryPath: string): string {
@@ -124,9 +143,23 @@ async function exists(filePath: string): Promise<boolean> {
   }
 }
 
+const SAFE_GIT_GLOBAL_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+];
+
 function runCommand(command: string, args: string[], cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, windowsHide: true });
+    const isGit = command === "git";
+    const finalCommand = isGit ? resolveGitExecutable() : command;
+    const finalArgs = isGit ? [...SAFE_GIT_GLOBAL_ARGS, ...args] : args;
+    const child = spawn(finalCommand, finalArgs, {
+      cwd,
+      windowsHide: true,
+      env: isGit ? buildMinimalGitEnvironment({ GIT_ALLOW_PROTOCOL: "file:http:https:ssh" }) : buildMinimalGitEnvironment(),
+    });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => (stdout += chunk.toString()));
@@ -140,13 +173,59 @@ function runCommand(command: string, args: string[], cwd: string): Promise<strin
 }
 
 async function copyLinkedWorktree(source: string, destination: string): Promise<void> {
-  const commonGitDirectory = (
-    await runCommand("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], source)
-  ).trim();
-  const sourceHead = (await runCommand("git", ["rev-parse", "HEAD"], source)).trim();
+  const [rawCommonDir, rawGitDir] = await Promise.all([
+    runCommand("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], source),
+    runCommand("git", ["rev-parse", "--path-format=absolute", "--git-dir"], source),
+  ]);
+  const commonGitDirectory = rawCommonDir.trim();
+  const gitDir = rawGitDir.trim();
+  if (
+    !commonGitDirectory ||
+    !gitDir ||
+    commonGitDirectory.startsWith("-") ||
+    isDisallowedUncPath(commonGitDirectory) ||
+    isProtectedHostSecretPath(commonGitDirectory) ||
+    isInside(source, commonGitDirectory) ||
+    canonicalizeWorkPath(source) === canonicalizeWorkPath(commonGitDirectory)
+  ) {
+    throw new WorkFileError("invalid_path", "Linked Git common directory is not permitted");
+  }
+  const commonDirInfo = await lstat(commonGitDirectory).catch(() => null);
+  if (!commonDirInfo?.isDirectory() || commonDirInfo.isSymbolicLink()) {
+    throw new WorkFileError("invalid_path", "Linked Git common directory must be an ordinary directory");
+  }
+  if (await exists(path.join(commonGitDirectory, "objects", "info", "alternates"))) {
+    throw new WorkFileError("invalid_path", "Git object alternates are not supported when copying a linked worktree");
+  }
+  const worktreesDir = path.join(commonGitDirectory, "worktrees");
+  if (!isInside(worktreesDir, gitDir)) {
+    throw new WorkFileError("invalid_path", "Source .git file is not a registered Git linked worktree");
+  }
+  const backlinkFile = path.join(gitDir, "gitdir");
+  const backlinkInfo = await lstat(backlinkFile).catch(() => null);
+  if (!backlinkInfo?.isFile() || backlinkInfo.isSymbolicLink()) {
+    throw new WorkFileError("invalid_path", "Linked Git worktree back-reference is missing");
+  }
+  const backlinkTarget = path.resolve(gitDir, (await readFile(backlinkFile, "utf8")).trim());
+  const [realBacklink, realSourceGit] = await Promise.all([
+    realpath(backlinkTarget).catch(() => null),
+    realpath(path.join(source, ".git")).catch(() => null),
+  ]);
+  if (
+    !realBacklink ||
+    !realSourceGit ||
+    canonicalizeWorkPath(realBacklink) !== canonicalizeWorkPath(realSourceGit)
+  ) {
+    throw new WorkFileError("invalid_path", "Linked Git worktree registration does not match source directory");
+  }
+
+  const sourceHead = (await runCommand("git", ["rev-parse", "--verify", "HEAD"], source)).trim();
+  if (!/^[0-9a-f]{40,64}$/i.test(sourceHead)) {
+    throw new WorkFileError("invalid_path", "Could not resolve linked worktree HEAD commit");
+  }
   await runCommand(
     "git",
-    ["clone", "--no-hardlinks", "--no-checkout", commonGitDirectory, destination],
+    ["clone", "--no-hardlinks", "--no-checkout", "--", commonGitDirectory, destination],
     path.dirname(destination)
   );
   await copyDirectoryEntries(
@@ -154,13 +233,60 @@ async function copyLinkedWorktree(source: string, destination: string): Promise<
     destination,
     new Set([WORKBOARD_DIRECTORY, ".git"])
   );
-  await runCommand("git", ["reset", "--mixed", sourceHead], destination);
+  await runCommand("git", ["reset", "--mixed", sourceHead, "--"], destination);
+}
+
+let cachedWindowsSidPromise: Promise<string | null> | null = null;
+const securedWorkboardDirs = new Set<string>();
+
+function getWindowsCurrentUserSid(): Promise<string | null> {
+  if (cachedWindowsSidPromise) return cachedWindowsSidPromise;
+  const whoami = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
+  cachedWindowsSidPromise = runCommand(whoami, ["/user", "/fo", "csv", "/nh"], process.cwd())
+    .then((stdout) => {
+      const match = stdout.trim().match(/,"?(S-1-[0-9-]+)"?\s*$/m);
+      return match ? match[1] : null;
+    })
+    .catch(() => null);
+  return cachedWindowsSidPromise;
+}
+
+async function ensurePrivateBoardDirectoryAcl(filePath: string): Promise<void> {
+  if (process.platform !== "win32") return;
+  const segments = path.resolve(filePath).split(path.sep);
+  const boardIdx = segments.findIndex((segment) => segment.toLowerCase() === WORKBOARD_DIRECTORY);
+  if (boardIdx <= 0) return;
+  const boardDir = segments.slice(0, boardIdx + 1).join(path.sep);
+  const key = boardDir.toLowerCase();
+  if (securedWorkboardDirs.has(key)) return;
+  const boardInfo = await lstat(boardDir).catch(() => null);
+  if (!boardInfo?.isDirectory() || boardInfo.isSymbolicLink()) {
+    throw new WorkFileError("invalid_path", "Refusing redirected .workboard directory");
+  }
+  const realBoardDir = await realpath(boardDir).catch(() => null);
+  if (!realBoardDir || canonicalizeWorkPath(realBoardDir) !== canonicalizeWorkPath(boardDir)) {
+    throw new WorkFileError("invalid_path", "Refusing redirected .workboard directory");
+  }
+  const sid = await getWindowsCurrentUserSid();
+  if (!sid) return;
+  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  await runCommand(
+    icacls,
+    [boardDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", `*${sid}:(OI)(CI)F`, "/c"],
+    process.cwd(),
+  ).then(
+    () => {
+      securedWorkboardDirs.add(key);
+    },
+    () => {},
+  );
 }
 
 async function writeAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await ensurePrivateBoardDirectoryAcl(filePath);
   const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx" });
+  await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
   try {
     await rename(temporaryPath, filePath);
   } catch (error) {
@@ -294,12 +420,27 @@ async function nextPromptFileName(directoryPath: string, index: WorkIndex): Prom
   }
 }
 
+async function shouldCopyCandidatePath(candidatePath: string): Promise<boolean> {
+  if (isPrivateRuntimePath(candidatePath) || isProtectedHostSecretPath(candidatePath)) {
+    return false;
+  }
+  const entryStat = await lstat(candidatePath).catch(() => null);
+  if (!entryStat || entryStat.isSymbolicLink()) {
+    return false;
+  }
+  return true;
+}
+
 async function copySourceDirectory(sourcePath: string, destinationPath: string): Promise<void> {
   const source = resolveWorkDirectory(sourcePath);
   const destination = resolveWorkDirectory(destinationPath);
-  const sourceInfo = await stat(source).catch(() => null);
-  if (!sourceInfo?.isDirectory()) {
+  const sourceStat = await lstat(source).catch(() => null);
+  if (!sourceStat?.isDirectory() || sourceStat.isSymbolicLink()) {
     throw new WorkFileError("source_not_found", "Source path is not an accessible directory");
+  }
+  const realSource = await realpath(source).catch(() => null);
+  if (!realSource || isProtectedHostSecretPath(realSource) || isDisallowedUncPath(realSource)) {
+    throw new WorkFileError("invalid_path", "Protected or remote source directory cannot be copied");
   }
   if (
     canonicalizeWorkPath(source) === canonicalizeWorkPath(destination) ||
@@ -319,8 +460,8 @@ async function copySourceDirectory(sourcePath: string, destinationPath: string):
     await mkdir(path.dirname(destination), { recursive: true });
   }
 
-  const gitEntry = await stat(path.join(source, ".git")).catch(() => null);
-  if (gitEntry?.isFile()) {
+  const gitEntry = await lstat(path.join(source, ".git")).catch(() => null);
+  if (gitEntry?.isFile() && !gitEntry.isSymbolicLink()) {
     await copyLinkedWorktree(source, destination);
     return;
   }
@@ -334,8 +475,10 @@ async function copySourceDirectory(sourcePath: string, destinationPath: string):
       force: false,
       errorOnExist: true,
       preserveTimestamps: true,
-      filter: (candidatePath) =>
-        candidatePath !== sourceBoardPath && !isInside(sourceBoardPath, candidatePath) && !isPrivateRuntimePath(candidatePath),
+      filter: async (candidatePath) =>
+        candidatePath !== sourceBoardPath &&
+        !isInside(sourceBoardPath, candidatePath) &&
+        (await shouldCopyCandidatePath(candidatePath)),
     });
   }
 }
@@ -347,13 +490,15 @@ async function copyDirectoryEntries(
 ): Promise<void> {
   await mkdir(destination, { recursive: true });
   for (const entry of await readdir(source, { withFileTypes: true })) {
-    if (excludedNames.has(entry.name)) continue;
-    await cp(path.join(source, entry.name), path.join(destination, entry.name), {
+    if (excludedNames.has(entry.name) || entry.isSymbolicLink()) continue;
+    const candidateSource = path.join(source, entry.name);
+    if (!(await shouldCopyCandidatePath(candidateSource))) continue;
+    await cp(candidateSource, path.join(destination, entry.name), {
       recursive: true,
       force: false,
       errorOnExist: true,
       preserveTimestamps: true,
-      filter: (candidatePath) => !isPrivateRuntimePath(candidatePath),
+      filter: shouldCopyCandidatePath,
     });
   }
 }
@@ -510,8 +655,21 @@ export async function readWorkPrompt(work: {
   directoryPath: string;
   promptFileName: string;
 }): Promise<WorkPromptState> {
-  const promptPath = getPromptPath(resolveWorkDirectory(work.directoryPath), work.promptFileName);
-  const [content, fileInfo] = await Promise.all([readFile(promptPath, "utf8"), stat(promptPath)]);
+  const directory = resolveWorkDirectory(work.directoryPath);
+  const directoryInfo = await lstat(directory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
+    throw new WorkFileError("invalid_path", "Work directory must be an ordinary directory");
+  }
+  const promptPath = getPromptPath(directory, work.promptFileName);
+  const fileInfo = await lstat(promptPath);
+  if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
+    throw new WorkFileError("invalid_prompt_path", "Symbolic link prompt files are not supported");
+  }
+  const realPromptPath = await realpath(promptPath);
+  if (isProtectedHostSecretPath(realPromptPath)) {
+    throw new WorkFileError("invalid_prompt_path", "Protected host files cannot be read as a Work prompt");
+  }
+  const content = await readFile(promptPath, "utf8");
   return {
     content,
     hash: hashWorkContent(content),
@@ -529,7 +687,14 @@ export async function writeWorkPrompt(
   const promptPath = getPromptPath(directoryPath, work.promptFileName);
   const previous = promptWriteQueues.get(promptPath) ?? Promise.resolve();
   const operation = previous.catch(() => {}).then(async () => {
-    const currentContent = await readFile(promptPath, "utf8").catch(() => "");
+    const existingInfo = await lstat(promptPath).catch((err) => {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (existingInfo && (!existingInfo.isFile() || existingInfo.isSymbolicLink())) {
+      throw new WorkFileError("invalid_prompt_path", "Symbolic link prompt files are not supported");
+    }
+    const currentContent = existingInfo ? await readFile(promptPath, "utf8").catch(() => "") : "";
     const currentHash = hashWorkContent(currentContent);
     if (expectedHash !== currentHash) {
       throw new WorkPromptConflictError(currentContent, currentHash);
@@ -568,7 +733,24 @@ export async function appendWorkFollowUp(
   const promptPath = getPromptPath(directoryPath, work.promptFileName);
   const previous = promptWriteQueues.get(promptPath) ?? Promise.resolve();
   const operation = previous.catch(() => {}).then(async () => {
-    const currentContent = await readFile(promptPath, "utf8").catch(() => "");
+    const directoryInfo = await lstat(directoryPath);
+    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
+      throw new WorkFileError("invalid_path", "Work directory must be an ordinary directory");
+    }
+    const existingInfo = await lstat(promptPath).catch((err) => {
+      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (existingInfo) {
+      if (!existingInfo.isFile() || existingInfo.isSymbolicLink()) {
+        throw new WorkFileError("invalid_prompt_path", "Symbolic link prompt files are not supported");
+      }
+      const realPromptPath = await realpath(promptPath);
+      if (isProtectedHostSecretPath(realPromptPath)) {
+        throw new WorkFileError("invalid_prompt_path", "Protected host files cannot be modified as a Work prompt");
+      }
+    }
+    const currentContent = existingInfo ? await readFile(promptPath, "utf8").catch(() => "") : "";
     const createdAt = options.createdAt ?? new Date();
     const marker = options.followUpId
       ? `<!-- workboard-${options.kind === "steering" ? "steering" : "follow-up"}:${options.followUpId} -->`
@@ -618,8 +800,8 @@ export async function copyWorkToExperimentBase(
     throw new WorkFileError("destination_exists", "Experiment snapshot already exists");
   }
   await mkdir(path.dirname(destination), { recursive: true });
-  const gitEntry = await stat(path.join(source, ".git")).catch(() => null);
-  if (gitEntry?.isFile()) {
+  const gitEntry = await lstat(path.join(source, ".git")).catch(() => null);
+  if (gitEntry?.isFile() && !gitEntry.isSymbolicLink()) {
     await copyLinkedWorktree(source, destination);
     return;
   }
@@ -632,4 +814,3 @@ export async function copyExperimentVariant(
 ): Promise<void> {
   await copySourceDirectory(basePath, destinationPath);
 }
-import { isPrivateRuntimePath } from "@/lib/native-runtime-paths";

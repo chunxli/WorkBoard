@@ -3,7 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getRepoWorkdirPath } from "@/lib/repo-workdir";
 import { canonicalizeWorkPath } from "@/lib/work-files";
 import { pathIsWithin } from "@/lib/native-runtime-paths";
-import { pairedWorkLane } from "@/lib/work-session-pair";
+import { findWorkSessionSlotBySessionId } from "@/lib/work-session-pair";
 
 export function ownedRunWhere(userId: string, runId?: string): Prisma.RunWhereInput {
   return {
@@ -24,7 +24,23 @@ export async function findActiveRunConflicts(
       id: true,
       executionPath: true,
       copilotSessionId: true,
-      work: { select: { directoryPath: true, sessionPair: { select: { cliSessionId: true, caseIqSessionId: true } } } },
+      work: {
+        select: {
+          directoryPath: true,
+          sessionPair: { select: { cliSessionId: true, caseIqSessionId: true } },
+          sessionSlots: {
+            select: {
+              position: true,
+              slotKey: true,
+              label: true,
+              engine: true,
+              sessionId: true,
+              resultsRoot: true,
+              folderName: true,
+            },
+          },
+        },
+      },
       task: { select: { repo: true } },
     },
   });
@@ -34,7 +50,7 @@ export async function findActiveRunConflicts(
         run.executionPath ??
         run.work?.directoryPath ??
         (run.task ? getRepoWorkdirPath(run.task.repo) : null);
-      if (run.work?.sessionPair && pairedWorkLane(run.work.sessionPair, run.copilotSessionId)) {
+      if (run.work && findWorkSessionSlotBySessionId(run.work, run.copilotSessionId)) {
         const shared = canonicalizeWorkPath(run.work.directoryPath);
         if (pathIsWithin(shared, targetPath) || pathIsWithin(targetPath, shared)) return true;
       }

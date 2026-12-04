@@ -17,6 +17,7 @@ import {
 } from "@/lib/copilot-runner";
 import { analyzeCopilotSessionEvents, readCopilotSessionInsights, subtractCopilotTokenUsage } from "@/lib/copilot-session-insights";
 import { getCaseIqStateRoot } from "@/lib/native-runtime-paths";
+import { redactJsonlLine, redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { readNativeSessionBindingSync } from "@/lib/native-session-bindings";
 import {
   persistCaseIqRetryCancellation, readCaseIqAttemptExit, readOptionalCaseIqBridgeJson, requestCaseIqBridgeCancellation,
@@ -227,7 +228,13 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
   const privatePrefixes = [privateRoot, privateRoot.replaceAll("\\", "/"), JSON.stringify(privateRoot).slice(1, -1)];
   const privatePathPattern = new RegExp(privatePrefixes.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
     process.platform === "win32" ? "gi" : "g");
-  const redact = (text: string) => text.replace(privatePathPattern, "<private CaseIQ>");
+  const redact = (text: string) => {
+    const withoutPaths = text.replace(privatePathPattern, "<private CaseIQ>");
+    const endsWithNewline = withoutPaths.endsWith("\n");
+    const rawLines = endsWithNewline ? withoutPaths.slice(0, -1).split("\n") : withoutPaths.split("\n");
+    const scrubbed = rawLines.map((line) => redactJsonlLine(line)).join("\n");
+    return endsWithNewline ? `${scrubbed}\n` : scrubbed;
+  };
   let recentOutput = "";
   const output = (text: string, stream: "stdout" | "stderr") => {
     const safeText = redact(text);
@@ -479,7 +486,9 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
       });
       const completion = insights.eventCount > cursor ? insights.completion : tracker.finish();
       const usage = subtractCopilotTokenUsage(insights.usage, baseline?.usage ?? null);
-      finalOutput = completion.rootFinalOutput;
+      finalOutput = completion.rootFinalOutput
+        ? redactSensitiveToolOutput(completion.rootFinalOutput.replace(privatePathPattern, "<private CaseIQ>"))
+        : null;
       const exitCode = code === 0 && launcher.bridgeExitCode === 0 ? native.exitCode : code || launcher.bridgeExitCode;
       if (cancelled || timedOut) return result(exitCode, null, usage);
       if (exitCode !== 0 && !fallbackAttempted && options.fallbackModel && options.fallbackModel !== model &&

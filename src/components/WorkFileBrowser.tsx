@@ -5,7 +5,7 @@ import { ArrowLeft, ChevronDown, ChevronRight, File, Folder, LoaderCircle, Messa
 import { z } from "zod";
 import { FollowUpComposerContext } from "@/components/FollowUpComposerContext";
 import { pairedLaneInfo } from "@/lib/work-session-pair";
-import { WorkFileNavigationContext, useWorkFileLocations, workFileLocations, type WorkFileLocation } from "@/components/WorkFileNavigationContext";
+import { WorkFileNavigationContext, useWorkFileLocations, type WorkFileLocation } from "@/components/WorkFileNavigationContext";
 
 export interface FileEntry {
   name: string;
@@ -56,10 +56,22 @@ export function hasHighlightedDescendant(
   return false;
 }
 
+export interface WorkFileSessionScope {
+  key: string;
+  label: string;
+  folder: string;
+}
+
+const DEFAULT_PAIRED_SCOPES: readonly WorkFileSessionScope[] = [
+  { key: "CLI", label: pairedLaneInfo.CLI.label, folder: pairedLaneInfo.CLI.folder },
+  { key: "CASEIQ", label: pairedLaneInfo.CASEIQ.label, folder: pairedLaneInfo.CASEIQ.folder },
+];
+
 export function scopeHasHighlightedFiles(
   highlights: ReadonlyMap<string, NewFileHighlightState>,
   pairedOutputRoot: string,
   location: WorkFileLocation,
+  sessionScopes: readonly WorkFileSessionScope[] = DEFAULT_PAIRED_SCOPES,
 ): boolean {
   if (location === "shared") {
     const pairedPrefix = `${pairedOutputRoot}/`;
@@ -68,7 +80,9 @@ export function scopeHasHighlightedFiles(
     }
     return false;
   }
-  return hasHighlightedDescendant(highlights, `${pairedOutputRoot}/${pairedLaneInfo[location].folder}`);
+  const matched = sessionScopes.find((scope) => scope.key === location);
+  if (!matched) return false;
+  return hasHighlightedDescendant(highlights, `${pairedOutputRoot}/${matched.folder}`);
 }
 
 export function activateNewFileHighlights(
@@ -292,12 +306,10 @@ export function Directory({
   );
 }
 
-const scopeLabel = (scope: WorkFileLocation) => scope === "shared" ? "Shared" : pairedLaneInfo[scope].label;
-const scopeListLabel = (scope: WorkFileLocation) => scope === "shared" ? "Shared Work files" : `${scopeLabel(scope)} output files`;
-
 function PairedFileScopes({
   workId,
   pairedOutputRoot,
+  sessionScopes = DEFAULT_PAIRED_SCOPES,
   version,
   detectNewAtVersion,
   highlights,
@@ -306,6 +318,7 @@ function PairedFileScopes({
 }: {
   workId: string;
   pairedOutputRoot: string;
+  sessionScopes?: readonly WorkFileSessionScope[];
   version: number;
   detectNewAtVersion: number;
   highlights: ReadonlyMap<string, NewFileHighlightState>;
@@ -316,38 +329,43 @@ function PairedFileScopes({
   const standalone = useWorkFileLocations();
   const workspace = useContext(WorkFileNavigationContext);
   const { location: scope, visited, selectLocation } = workspace ?? standalone;
+  const allScopes = [
+    { key: "shared", label: "Shared", folder: "" },
+    ...sessionScopes,
+  ];
+  const activeScope = allScopes.some((item) => item.key === scope) ? scope : "shared";
 
   return <>
     <div role="tablist" aria-label="Work file locations" className="work-file-scopes" onKeyDown={(event) => {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-      const current = workFileLocations.indexOf(scope);
-      const next = event.key === "Home" ? workFileLocations[0] : event.key === "End" ? workFileLocations.at(-1)
-        : event.key === "ArrowLeft" ? workFileLocations[(current + workFileLocations.length - 1) % workFileLocations.length]
-          : event.key === "ArrowRight" ? workFileLocations[(current + 1) % workFileLocations.length] : undefined;
+      const current = allScopes.findIndex((item) => item.key === activeScope);
+      const next = event.key === "Home" ? allScopes[0] : event.key === "End" ? allScopes.at(-1)
+        : event.key === "ArrowLeft" ? allScopes[(current + allScopes.length - 1) % allScopes.length]
+          : event.key === "ArrowRight" ? allScopes[(current + 1) % allScopes.length] : undefined;
       if (!next) return;
       event.preventDefault();
-      selectLocation(next);
-      document.getElementById(`${prefix}-tab-${next}`)?.focus();
+      selectLocation(next.key);
+      document.getElementById(`${prefix}-tab-${next.key}`)?.focus();
     }}>
-      {workFileLocations.map((location) => {
-        const hasNew = scope !== location && scopeHasHighlightedFiles(highlights, pairedOutputRoot, location);
-        return <button key={location} type="button" role="tab" className="work-file-scope"
-          id={`${prefix}-tab-${location}`} aria-controls={`${prefix}-folder-${location}`}
-          aria-selected={scope === location} tabIndex={scope === location ? 0 : -1} onClick={() => selectLocation(location)}>
-          {scopeLabel(location)}
+      {allScopes.map((item) => {
+        const hasNew = activeScope !== item.key && scopeHasHighlightedFiles(highlights, pairedOutputRoot, item.key, sessionScopes);
+        return <button key={item.key} type="button" role="tab" className="work-file-scope"
+          id={`${prefix}-tab-${item.key}`} aria-controls={`${prefix}-folder-${item.key}`}
+          aria-selected={activeScope === item.key} tabIndex={activeScope === item.key ? 0 : -1} onClick={() => selectLocation(item.key)}>
+          {item.label}
           {hasNew && <><span className="work-file-scope-dot" aria-hidden="true" /><span className="sr-only"> (new files)</span></>}
         </button>;
       })}
     </div>
-    {workFileLocations.map((location) => {
-      const directory = location === "shared" ? "" : `${pairedOutputRoot}/${pairedLaneInfo[location].folder}`;
-      const selected = scope === location;
-      return <section key={location} id={`${prefix}-folder-${location}`} role="tabpanel"
-        aria-labelledby={`${prefix}-tab-${location}`} hidden={!selected} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto">
+    {allScopes.map((item) => {
+      const directory = item.key === "shared" ? "" : `${pairedOutputRoot}/${item.folder}`;
+      const selected = activeScope === item.key;
+      return <section key={item.key} id={`${prefix}-folder-${item.key}`} role="tabpanel"
+        aria-labelledby={`${prefix}-tab-${item.key}`} hidden={!selected} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto">
         <p className="mb-1 px-1 text-[10px] text-neutral-400" title={directory || undefined}>
-          {location === "shared" ? "Shared Work folder" : `${scopeLabel(location)} results and Run artifacts`}
+          {item.key === "shared" ? "Shared Work folder" : `${item.label} results and Run artifacts`}
         </p>
-        {visited.has(location) && <Directory
+        {visited.has(item.key) && <Directory
           workId={workId}
           directory={directory}
           version={version}
@@ -356,8 +374,8 @@ function PairedFileScopes({
           onNewFiles={onNewFiles}
           onFileInteract={onFileInteract}
           active={selected}
-          label={scopeListLabel(location)}
-          emptyMessage={location === "shared" ? undefined : "No files in this output folder yet. Refresh after the Run writes files."}
+          label={item.key === "shared" ? "Shared Work files" : `${item.label} output files`}
+          emptyMessage={item.key === "shared" ? undefined : "No files in this output folder yet. Refresh after the Run writes files."}
         />}
       </section>;
     })}
@@ -369,11 +387,13 @@ const EMPTY_RUN_IDS: readonly string[] = [];
 export default function WorkFileBrowser({
   workId,
   pairedOutputRoot,
+  sessionScopes,
   activeRunIds = EMPTY_RUN_IDS,
   initialHighlights,
 }: {
   workId: string;
   pairedOutputRoot?: string;
+  sessionScopes?: readonly WorkFileSessionScope[];
   activeRunIds?: readonly string[];
   initialHighlights?: readonly string[];
 }) {
@@ -510,6 +530,7 @@ export default function WorkFileBrowser({
         key={workId}
         workId={workId}
         pairedOutputRoot={pairedOutputRoot}
+        sessionScopes={sessionScopes}
         version={version}
         detectNewAtVersion={detectNewAtVersion}
         highlights={highlights}

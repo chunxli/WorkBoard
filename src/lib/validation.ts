@@ -1,14 +1,76 @@
 import { z } from "zod";
 import { attachmentIdsSchema } from "@/lib/work-attachment-types";
+import { isAllowedGitRemoteUrl, isValidGitBranchName } from "@/lib/resource-input";
+import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
-export const createRepoSchema = z.object({
+const gitBranchSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine(isValidGitBranchName, "Invalid Git branch name");
+
+const repoObjectSchema = z.object({
   name: z.string().min(1).max(200),
   sourceType: z.enum(["LOCAL_PATH", "GIT_URL"]),
-  location: z.string().min(1).max(1000),
-  defaultBranch: z.string().min(1).max(200).default("main"),
+  location: z
+    .string()
+    .trim()
+    .min(1)
+    .max(1000)
+    .refine((value) => !value.startsWith("-") && !/[\u0000\r\n]/.test(value), "Invalid repository location"),
+  defaultBranch: gitBranchSchema.default("main"),
 });
 
-export const updateRepoSchema = createRepoSchema.partial();
+export const createRepoSchema = repoObjectSchema.superRefine((data, ctx) => {
+  if (data.sourceType === "GIT_URL" && !isAllowedGitRemoteUrl(data.location)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["location"],
+      message: "Git URL must use https://, http://, ssh://, or git@host:path",
+    });
+  }
+  if (data.sourceType === "LOCAL_PATH") {
+    if (isDisallowedUncPath(data.location)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["location"],
+        message: "UNC network paths are disabled by default",
+      });
+    } else if (isProtectedHostSecretPath(data.location)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["location"],
+        message: "Protected host secret directories cannot be registered as a repository",
+      });
+    }
+  }
+});
+
+export const updateRepoSchema = repoObjectSchema.partial().superRefine((data, ctx) => {
+  if (data.sourceType === "GIT_URL" && data.location !== undefined && !isAllowedGitRemoteUrl(data.location)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["location"],
+      message: "Git URL must use https://, http://, ssh://, or git@host:path",
+    });
+  }
+  if (data.sourceType === "LOCAL_PATH" && data.location !== undefined) {
+    if (isDisallowedUncPath(data.location)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["location"],
+        message: "UNC network paths are disabled by default",
+      });
+    } else if (isProtectedHostSecretPath(data.location)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["location"],
+        message: "Protected host secret directories cannot be registered as a repository",
+      });
+    }
+  }
+});
 
 export const createTaskSchema = z.object({
   name: z.string().min(1).max(200),
@@ -52,7 +114,8 @@ export const createWorkSchema = z
     name: z.string().trim().min(1).max(200),
     directoryPath: z.string().trim().min(1).max(2000),
     prompt: z.string().min(1).max(100000),
-    startMode: z.literal("paired").optional(),
+    startMode: z.enum(["paired", "multi"]).optional(),
+    requiresCaseIq: z.boolean().optional(),
     initialization: z.enum(["USE_PATH", "COPY_PATH", "COPY_REPO"]).default("USE_PATH"),
     sourcePath: z.string().trim().min(1).max(2000).nullish(),
     sourceRepoId: z.string().min(1).nullish(),

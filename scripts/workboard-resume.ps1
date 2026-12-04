@@ -56,8 +56,29 @@ try {
             $copilotArgs += [string]$arg
         }
     }
+    $copilotCommand = $null
+    if ($launch.PSObject.Properties['nativeExecutable'] -and $launch.nativeExecutable) {
+        $candidate = [string]$launch.nativeExecutable
+        if ($candidate -match '\.(exe|com)$' -and [System.IO.File]::Exists($candidate)) {
+            $copilotCommand = $candidate
+        }
+    }
+    if (-not $copilotCommand) {
+        $resolved = Get-Command copilot -ErrorAction Stop | Select-Object -First 1
+        if ($resolved.CommandType -eq [System.Management.Automation.CommandTypes]::Function) {
+            $copilotCommand = $resolved
+        }
+        else {
+            $copilotCommand = Get-Command copilot -CommandType Application -ErrorAction Stop |
+                Where-Object { $_.Source -match '\.(exe|com)$' } |
+                Select-Object -First 1 -ExpandProperty Source
+        }
+    }
+    if (-not $copilotCommand) {
+        throw "Copilot CLI native executable (.exe) was not found. Batch/script wrappers are refused for security."
+    }
     $env:SUPPORTIQ_INTERACTIVE_AUTH = "1"
-    & copilot @copilotArgs
+    & $copilotCommand @copilotArgs
     $exitCode = $LASTEXITCODE
 }
 catch {

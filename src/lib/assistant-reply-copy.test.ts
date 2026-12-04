@@ -9,7 +9,7 @@ describe("Assistant full-reply multi-format copy", () => {
   const sampleMarkdown = [
     "### 中文版",
     "",
-    "**Symptoms（现象）：** 客户希望通过 [工单 2611270060000489](https://example.com/case) 访问 `21Vianet`。",
+    "**Symptoms（现象）：** 客户希望通过 [工单 1000000000000001](https://example.com/case) 访问 `ContosoCloud`。",
     "",
     "- 第一步：选择 **Verify and save**",
     "- 第二步：运行试点流水线",
@@ -33,7 +33,7 @@ describe("Assistant full-reply multi-format copy", () => {
   it("strips Markdown formatting cleanly when format is plain text", async () => {
     const plain = markdownToPlainText(sampleMarkdown);
     expect(plain).toContain("中文版");
-    expect(plain).toContain("Symptoms（现象）： 客户希望通过 工单 2611270060000489 (https://example.com/case) 访问 21Vianet。");
+    expect(plain).toContain("Symptoms（现象）： 客户希望通过 工单 1000000000000001 (https://example.com/case) 访问 ContosoCloud。");
     expect(plain).toContain("- 第一步：选择 Verify and save");
     expect(plain).toContain("az account show");
     expect(plain).not.toContain("**");
@@ -52,8 +52,8 @@ describe("Assistant full-reply multi-format copy", () => {
     const html = markdownToBasicHtml(sampleMarkdown);
     expect(html).toContain("<h3>中文版</h3>");
     expect(html).toContain('<strong>Symptoms（现象）：</strong>');
-    expect(html).toContain('<a href="https://example.com/case">工单 2611270060000489</a>');
-    expect(html).toContain("<code>21Vianet</code>");
+    expect(html).toContain('<a href="https://example.com/case">工单 1000000000000001</a>');
+    expect(html).toContain("<code>ContosoCloud</code>");
     expect(html).toContain("<ul><li>第一步：选择 <strong>Verify and save</strong></li><li>第二步：运行试点流水线</li></ul>");
     expect(html).toContain('<pre><code class="language-powershell">az account show</code></pre>');
 

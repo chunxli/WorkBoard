@@ -2,7 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, open, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { extractCreatedPathsFromDiff, listCreatedRunFiles, listWorkDirectory, previewWorkFile } from "./work-directory-browser";
+import {
+  extractCreatedPathsFromDiff,
+  listCreatedRunFiles,
+  listWorkDirectory,
+  previewSessionArtifactFile,
+  previewWorkFile,
+  resolveRelativePathWithinRoot,
+} from "./work-directory-browser";
 import { pairedLaneInfo, pairedOutputFolder } from "./work-session-pair";
 
 let fixture: string;
@@ -135,6 +142,30 @@ describe("read-only browser file responses", () => {
     await file.truncate(16 * 1024 * 1024 + 1);
     await file.close();
     await expect(previewWorkFile(root, "large.log")).rejects.toMatchObject({ status: 413 });
+  });
+
+  it("resolves in-Work target paths and previews verified session artifact files with sandboxed CSP while rejecting symlinks", async () => {
+    const nestedFile = path.join(root, "reports", "out.html");
+    await mkdir(path.dirname(nestedFile), { recursive: true });
+    await writeFile(nestedFile, "<h1>Result</h1>");
+    await expect(resolveRelativePathWithinRoot(root, nestedFile)).resolves.toBe("reports/out.html");
+    await expect(resolveRelativePathWithinRoot(root, path.join(fixture, "outside.html"))).resolves.toBeNull();
+    await expect(resolveRelativePathWithinRoot(root, "\\\\remote\\share\\out.html")).resolves.toBeNull();
+
+    const sessionFiles = path.join(fixture, "session-files");
+    await mkdir(sessionFiles, { recursive: true });
+    await writeFile(path.join(sessionFiles, "draft.html"), "<h1>Draft</h1>");
+    const response = await previewSessionArtifactFile(sessionFiles, "draft.html");
+    expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(response.headers.get("content-security-policy")).toContain("sandbox;");
+    expect(await response.text()).toBe("<h1>Draft</h1>");
+
+    const outsideDir = path.join(fixture, "outside-session");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outsideDir, "secret.txt"), "secret");
+    await symlink(outsideDir, path.join(sessionFiles, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await expect(previewSessionArtifactFile(sessionFiles, "linked/secret.txt")).rejects.toMatchObject({ status: 403 });
+    await expect(previewSessionArtifactFile(sessionFiles, "../outside-session/secret.txt")).rejects.toMatchObject({ status: 400 });
   });
 });
 

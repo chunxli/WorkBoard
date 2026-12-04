@@ -23,7 +23,7 @@ import WorkQuickActions from "@/components/WorkQuickActions";
 import { localTerminalAvailable } from "@/lib/local-terminal-policy";
 import { isTerminalResumeReady } from "@/lib/terminal-resume";
 import { assertPairedRunArtifactLocation } from "@/lib/work-pair-directories";
-import { readRunDiffPreview, readRunLogTail } from "@/lib/run-artifacts";
+import { assertSafeRunFilePath, readRunDiffPreview, readRunLogTail } from "@/lib/run-artifacts";
 import MetaChip from "@/components/MetaChip";
 import SectionHeading from "@/components/SectionHeading";
 import MarkdownResult from "@/components/MarkdownResult";
@@ -46,7 +46,7 @@ export default async function RunDetailPage({
     where: ownedRunWhere(userId, id),
     include: {
       task: { include: { repo: true } },
-      work: { include: { sessionPair: true } },
+      work: { include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
       resumedFromRun: { select: { id: true, trigger: true, status: true } },
       resumedRuns: {
         orderBy: { createdAt: "desc" },
@@ -61,14 +61,28 @@ export default async function RunDetailPage({
   const statusMessage = getRunStatusMessage(run.status, run.errorMessage);
 
   let pairedOutputError = false;
-  if (run.work?.sessionPair) {
+  if (run.work?.sessionPair || (run.work?.sessionSlots && run.work.sessionSlots.length > 0)) {
     try { await assertPairedRunArtifactLocation(run.work, run); }
     catch { pairedOutputError = true; }
   }
-  const log = !pairedOutputError && run.logPath ? await readRunLogTail(run.logPath).catch(() => "") : "";
+  const log = !pairedOutputError && run.logPath
+    ? await assertSafeRunFilePath(run.logPath, {
+        workDirectory: run.work?.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: Boolean(run.work),
+      })
+        .then((safeLog) => readRunLogTail(safeLog))
+        .catch(() => "")
+    : "";
 
   const diff = pairedOutputError ? "" : run.outputDir
-    ? await readRunDiffPreview(path.join(run.outputDir, "diff.patch")).catch(() => "")
+    ? await assertSafeRunFilePath(path.join(run.outputDir, "diff.patch"), {
+        workDirectory: run.work?.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: Boolean(run.work),
+      })
+        .then((safeDiff) => readRunDiffPreview(safeDiff))
+        .catch(() => "")
     : await getRunDiff(run);
 
   const workdirPath =
@@ -77,10 +91,13 @@ export default async function RunDetailPage({
 
   const isLive = run.status === "PENDING" || run.status === "RUNNING";
   const liveProcess = isLive ? getRunProcessStats(run.id) : undefined;
-  const requestHost = (await headers()).get("host") ?? "";
+  const requestHeaders = await headers();
+  const requestHost = requestHeaders.get("host") ?? "";
   const sameMachine = !run.hostname || run.hostname === hostname();
   const ownerArchived = run.work?.status === "ARCHIVED" || Boolean(run.task?.archivedAt);
-  const canOpenTerminal = localTerminalAvailable(requestHost) && sameMachine;
+  const canOpenTerminal =
+    localTerminalAvailable(requestHost, process.env, requestHeaders.get("x-forwarded-host")) &&
+    sameMachine;
   const resumeReady =
     Boolean(run.copilotSessionId) &&
     canOpenTerminal &&

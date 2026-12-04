@@ -22,108 +22,221 @@ import {
   getWorkRunQueueKey, getWorkQueueBlockedReason, orderPendingWorkRuns, QUEUED_FOLLOW_UP_MODE,
 } from "@/lib/work-run-queue";
 import {
-  assertPairedInputDirectory, matchesPairedWorkspace, pairedWorkspacePath, provisionPairedWorkspaces, verifyPairedWorkspaces, WorkPairError,
+  assertPairedInputDirectory,
+  matchesPairedWorkspace,
+  provisionMultiSessionWorkspaces,
+  provisionPairedWorkspaces,
+  verifySessionSlotWorkspaces,
+  workSessionSlotWorkspacePath,
+  WorkPairError,
 } from "@/lib/work-pair-directories";
 import {
-  pairedLaneInfo, pairedSessionId, pairedWorkLane, pairedWorkLanes, type PairedWorkFollowUp,
-  type PairedWorkLane, type WorkSessionPairIds,
+  buildMultiSessionSlots,
+  findWorkSessionSlotByKey,
+  findWorkSessionSlotBySessionId,
+  resolveWorkSessionSlots,
+  type PairedWorkFollowUp,
+  type ResolvedWorkSessionSlot,
+  type WorkSessionStartSpec,
 } from "@/lib/work-session-pair";
 
-type OwnedWork = Prisma.WorkGetPayload<{ include: { sessionPair: true } }>;
+type OwnedWork = Prisma.WorkGetPayload<{ include: { sessionPair: true; sessionSlots: true } }>;
 
 export class PairedAdmissionRejectedError extends WorkPairError {}
 
 async function ownedLocalWork(userId: string, workId: string) {
-  const work = await prisma.work.findFirst({ where: { userId, id: workId }, include: { sessionPair: true } });
+  const work = await prisma.work.findFirst({
+    where: { userId, id: workId },
+    include: { sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } },
+  });
   if (!work) throw new WorkPairError("Work not found.", 404);
   if (work.hostname !== hostname()) throw new WorkPairError("Open this Work on its verified owning Windows host.");
   return work;
 }
 
-function assertLane(work: OwnedWork, pair: WorkSessionPairIds, run: Run) {
-  if (run.workId !== work.id || run.taskId !== null || run.experimentVariantId !== null ||
-      !["WORK", "FOLLOW_UP", "TERMINAL_RESUME"].includes(run.trigger) || run.hostname !== hostname() ||
-      !matchesPairedWorkspace({ directoryPath: work.directoryPath, sessionPair: pair }, run)) {
-    throw new WorkPairError("A Run does not match the saved paired Session. Neither Session was sent a message.");
+function assertSlotRun(work: OwnedWork, run: Run) {
+  if (
+    run.workId !== work.id ||
+    run.taskId !== null ||
+    run.experimentVariantId !== null ||
+    !["WORK", "FOLLOW_UP", "TERMINAL_RESUME"].includes(run.trigger) ||
+    run.hostname !== hostname() ||
+    !matchesPairedWorkspace(work, run)
+  ) {
+    throw new WorkPairError("A Run does not match its saved Session. No Session was sent a message.");
   }
 }
 
-function receipt(pair: WorkSessionPairIds, runs: Run[]) {
-  return { runs: runs.map((run) => {
-    const lane = pairedWorkLane(pair, run.copilotSessionId);
-    if (!lane) throw new WorkPairError("A Run is outside the saved Session pair.");
-    return { lane, runId: run.id, sessionId: pairedSessionId(pair, lane), queued: run.concurrencyMode === QUEUED_FOLLOW_UP_MODE };
-  }) };
+function receipt(work: OwnedWork, runs: Run[]) {
+  const isLegacyPair = Boolean(work.sessionPair && (!work.sessionSlots || work.sessionSlots.length === 0));
+  return {
+    runs: runs.map((run) => {
+      const slot = findWorkSessionSlotBySessionId(work, run.copilotSessionId);
+      if (!slot) throw new WorkPairError("A Run is outside this Work's saved Sessions.");
+      return {
+        lane: slot.engine,
+        ...(isLegacyPair ? {} : { slotKey: slot.slotKey, label: slot.label }),
+        runId: run.id,
+        sessionId: slot.sessionId,
+        queued: run.concurrencyMode === QUEUED_FOLLOW_UP_MODE,
+      };
+    }),
+  };
 }
 
 function enqueue(runs: Run[]) {
   for (const run of runs) jobQueue.enqueue(getWorkRunQueueKey(run), () => executeWorkRun(run.id));
 }
 
-function pairedRunData(options: {
+function slotRunData(options: {
   work: OwnedWork;
-  pair: WorkSessionPairIds;
-  lane: PairedWorkLane;
+  slot: ResolvedWorkSessionSlot;
   id: string;
   prompt: string;
   attachments: WorkAttachment[];
   parent?: Run;
   queue?: boolean;
+  useSlotConfig?: boolean;
 }): Prisma.RunCreateManyInput {
-  const { work, pair, lane, id, prompt, attachments, parent, queue } = options;
-  const executionPath = pairedWorkspacePath(work.directoryPath, pair, lane);
-  const settings = resolveFollowUpExecutionSettings(work, parent ?? null);
+  const { work, slot, id, prompt, attachments, parent, queue, useSlotConfig } = options;
+  const executionPath = workSessionSlotWorkspacePath(work.directoryPath, slot);
+  const settingsSource = useSlotConfig
+    ? {
+        agent: slot.agent,
+        model: slot.model,
+        fallbackModel: slot.fallbackModel,
+        contextTier: slot.contextTier,
+        reasoningEffort: slot.reasoningEffort,
+        permissionMode: slot.permissionMode,
+        outputFormat: slot.outputFormat,
+        timeoutSeconds: slot.timeoutSeconds,
+      }
+    : work;
+  const settings = resolveFollowUpExecutionSettings(settingsSource, parent ?? null);
   return {
     ...settings,
-    id, workId: work.id, hostname: hostname(), status: "PENDING", engine: lane,
-    providerId: lane === "CASEIQ" ? "caseiq" : null,
-    permissionMode: lane === "CASEIQ" ? "default" : settings.permissionMode,
-    outputFormat: lane === "CASEIQ" ? "json" : parent?.outputFormat ?? work.outputFormat,
-    trigger: parent ? "FOLLOW_UP" : "WORK", promptSnapshot: prompt,
-    executionPath, outputDir: getWorkRunArtifactPaths(executionPath, id).outputDirectory,
-    copilotSessionId: pairedSessionId(pair, lane),
+    id,
+    workId: work.id,
+    hostname: hostname(),
+    status: "PENDING",
+    engine: slot.engine,
+    providerId: slot.engine === "CASEIQ" ? "caseiq" : null,
+    permissionMode: slot.engine === "CASEIQ" ? "default" : settings.permissionMode,
+    outputFormat: slot.engine === "CASEIQ" ? "json" : parent?.outputFormat ?? settingsSource.outputFormat,
+    trigger: parent ? "FOLLOW_UP" : "WORK",
+    promptSnapshot: prompt,
+    executionPath,
+    outputDir: getWorkRunArtifactPaths(executionPath, id).outputDirectory,
+    copilotSessionId: slot.sessionId,
     attachmentsJson: attachments.length ? JSON.stringify(attachments) : null,
     resumedFromRunId: parent?.id ?? null,
     concurrencyMode: queue ? QUEUED_FOLLOW_UP_MODE : parent ? "FOLLOW_UP_RESUME" : "DIRECT",
   };
 }
 
-export async function startPairedWork(userId: string, workId: string) {
+export async function startPairedWork(
+  userId: string,
+  workId: string,
+  sessions?: readonly WorkSessionStartSpec[],
+) {
   return withRunStartLock([`work:${workId}`], async () => {
     const work = await ownedLocalWork(userId, workId);
-    if (work.sessionPair) {
-      const { sessionPair: pair } = work;
+    const existingSlots = resolveWorkSessionSlots(work);
+    if (existingSlots) {
+      const sessionIds = existingSlots.map((slot) => slot.sessionId);
       const initial = await prisma.run.findMany({
-        where: { workId, trigger: "WORK", copilotSessionId: { in: [pair.cliSessionId, pair.caseIqSessionId] } },
+        where: { workId, trigger: "WORK", copilotSessionId: { in: sessionIds } },
       });
-      if (initial.length !== 2 || new Set(initial.map((run) => run.copilotSessionId)).size !== 2) {
-        throw new WorkPairError("Original paired Runs are unavailable. No Session was restarted.");
+      if (initial.length !== existingSlots.length || new Set(initial.map((run) => run.copilotSessionId)).size !== existingSlots.length) {
+        throw new WorkPairError("Original Session Runs are unavailable. No Session was restarted.");
       }
-      initial.forEach((run) => assertLane(work, pair, run));
-      return receipt(pair, initial);
+      initial.forEach((run) => assertSlotRun(work, run));
+      const ordered = existingSlots.map((slot) => initial.find((run) => run.copilotSessionId === slot.sessionId)!);
+      return receipt(work, ordered);
     }
     if (work.status === "ARCHIVED") throw new WorkPairError("Restore this Work before starting its Sessions.");
 
     if (await prisma.run.count({ where: { workId } }) || await prisma.task.count({ where: { workId } })) {
-      throw new WorkPairError("Start both Sessions on a new Work without Runs or Automations.");
+      throw new WorkPairError("Start multiple Sessions on a new Work without Runs or Automations.");
     }
-    const [installation] = await Promise.all([getCaseIqInstallation(), getCaseIqPromptPowerShell()]);
+
+    const needsCaseIq = !sessions || sessions.some((session) => session.engine === "CASEIQ");
+    const installationRoot = needsCaseIq
+      ? (await Promise.all([getCaseIqInstallation(), getCaseIqPromptPowerShell()]))[0].root
+      : null;
     const root = work.directoryPath;
-    await assertPairedInputDirectory(root, installation.root);
+    await assertPairedInputDirectory(root, installationRoot);
     if ((await findActiveRunConflicts(userId, root, true)).length) {
       throw new WorkPairError("Wait for the Run using this Work directory to finish.");
     }
     const [attachments, savedPrompt] = await Promise.all([readInitialWorkAttachments(work), readWorkPrompt(work)]);
     const prompt = savedPrompt.content.trim() ? savedPrompt.content : attachments.length ? "Please review the attached files." : "";
-    if (!prompt.trim() || isCaseIqAuthenticationCommand(prompt)) {
-      throw new WorkPairError("Enter a task Prompt or attach a file before starting both Sessions.", 400);
+    if (!prompt.trim() || (needsCaseIq && isCaseIqAuthenticationCommand(prompt))) {
+      throw new WorkPairError("Enter a task Prompt or attach a file before starting Sessions.", 400);
+    }
+
+    if (sessions && sessions.length > 0) {
+      const groupId = randomUUID();
+      const sessionIds = sessions.map(() => randomUUID());
+      const slots = buildMultiSessionSlots(sessions, groupId, sessionIds);
+      const directories = await provisionMultiSessionWorkspaces(root, slots);
+      let runs: Run[];
+      let createdSlots: OwnedWork["sessionSlots"];
+      try {
+        const records = slots.map((slot) =>
+          slotRunData({
+            work,
+            slot,
+            id: randomUUID(),
+            prompt,
+            attachments,
+            useSlotConfig: true,
+          }),
+        );
+        const txResults = await prisma.$transaction([
+          ...slots.map((slot) =>
+            prisma.workSessionSlot.create({
+              data: {
+                workId,
+                position: slot.position,
+                slotKey: slot.slotKey,
+                label: slot.label,
+                engine: slot.engine,
+                sessionId: slot.sessionId,
+                resultsRoot: slot.resultsRoot,
+                folderName: slot.folderName,
+                agent: slot.agent,
+                model: slot.model,
+                fallbackModel: slot.fallbackModel,
+                contextTier: slot.contextTier,
+                reasoningEffort: slot.reasoningEffort,
+                permissionMode: slot.permissionMode,
+                outputFormat: slot.outputFormat,
+                timeoutSeconds: slot.timeoutSeconds,
+              },
+            }),
+          ),
+          ...records.map((data) => prisma.run.create({ data })),
+        ]);
+        createdSlots = txResults.slice(0, slots.length) as OwnedWork["sessionSlots"];
+        runs = txResults.slice(slots.length) as Run[];
+      } catch (error) {
+        await directories.discardEmpty();
+        throw error;
+      }
+      enqueue(runs);
+      return receipt({ ...work, sessionSlots: createdSlots }, runs);
     }
 
     const pair = { cliSessionId: randomUUID(), caseIqSessionId: randomUUID() };
     const directories = await provisionPairedWorkspaces(root, pair);
-    let runs;
+    const workWithPair: OwnedWork = { ...work, sessionPair: { workId, ...pair } };
+    const legacySlots = resolveWorkSessionSlots(workWithPair)!;
+    let runs: Run[];
     try {
-      const records = pairedWorkLanes.map((lane) => pairedRunData({ work, pair, lane, id: randomUUID(), prompt, attachments }));
+      const records = legacySlots.map((slot) =>
+        slotRunData({ work: workWithPair, slot, id: randomUUID(), prompt, attachments }),
+      );
       const [, cli, caseIq] = await prisma.$transaction([
         prisma.workSessionPair.create({ data: { workId, ...pair } }),
         prisma.run.create({ data: records[0] }),
@@ -135,38 +248,56 @@ export async function startPairedWork(userId: string, workId: string) {
       throw error;
     }
     enqueue(runs);
-    return receipt(pair, runs);
+    return receipt(workWithPair, runs);
   });
 }
 
-function pairedFollowUpId(workId: string, requestId: string, lane: PairedWorkLane) {
-  return uuidV5(JSON.stringify(["workboard-paired-follow-up", workId, requestId, lane]), uuidV5.URL);
+function pairedFollowUpId(workId: string, requestId: string, targetKey: string) {
+  return uuidV5(JSON.stringify(["workboard-paired-follow-up", workId, requestId, targetKey]), uuidV5.URL);
 }
 
-async function admitPairedFollowUp(work: OwnedWork, pair: WorkSessionPairIds, request: PairedWorkFollowUp) {
+function resolveRequestedTargets(work: OwnedWork, request: PairedWorkFollowUp) {
+  return request.targets.map((target) => {
+    const key = target.slotKey ?? target.lane;
+    const slot = findWorkSessionSlotByKey(work, key);
+    if (!slot || slot.engine !== target.lane) {
+      throw new WorkPairError(`Selected Session "${key}" is not part of this Work.`);
+    }
+    return { slot, expectedParentRunId: target.expectedParentRunId };
+  });
+}
+
+async function admitPairedFollowUp(work: OwnedWork, request: PairedWorkFollowUp) {
   const { id: workId, userId, directoryPath: root } = work;
-  await verifyPairedWorkspaces(root, pair, request.targets.map(({ lane }) => lane));
+  const resolvedTargets = resolveRequestedTargets(work, request);
+  const useSlotConfig = Boolean(work.sessionSlots && work.sessionSlots.length > 0);
+  await verifySessionSlotWorkspaces(root, resolvedTargets.map(({ slot }) => slot));
   const active = await prisma.run.findMany({ where: { workId, status: { in: ["PENDING", "RUNNING"] } } });
-  active.forEach((run) => assertLane(work, pair, run));
+  active.forEach((run) => assertSlotRun(work, run));
   const activeIds = new Set(active.map(({ id }) => id));
   const conflicts = await findActiveRunConflicts(userId, root, true);
   if (conflicts.some(({ id }) => !activeIds.has(id))) {
     throw new WorkPairError("Wait for the other Run using this Work directory to finish.");
   }
-  const parents = [];
-  for (const { lane, expectedParentRunId } of request.targets) {
-    const sessionId = pairedSessionId(pair, lane);
-    const label = pairedLaneInfo[lane].label;
+  const parents: Array<{ slot: ResolvedWorkSessionSlot; parent: Run; queue: boolean }> = [];
+  for (const { slot, expectedParentRunId } of resolvedTargets) {
+    const sessionId = slot.sessionId;
+    const label = slot.label;
     const laneActive = active.filter((run) => run.copilotSessionId === sessionId);
     const parent = orderPendingWorkRuns(laneActive).at(-1) ?? await prisma.run.findFirst({
-      where: { workId, copilotSessionId: sessionId, experimentVariantId: null,
-        status: { notIn: ["PENDING", "RUNNING"] }, startedAt: { not: null } },
+      where: {
+        workId,
+        copilotSessionId: sessionId,
+        experimentVariantId: null,
+        status: { notIn: ["PENDING", "RUNNING"] },
+        startedAt: { not: null },
+      },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
     if (!parent || parent.id !== expectedParentRunId) {
       throw new WorkPairError(`${label}'s selected Run changed. Refresh the Conversation before sending.`);
     }
-    assertLane(work, pair, parent);
+    assertSlotRun(work, parent);
     if (await prisma.run.count({ where: { copilotSessionId: sessionId, OR: [{ workId: null }, { workId: { not: workId } }] } })) {
       throw new WorkPairError(`${label}'s Session is also associated with another Work.`);
     }
@@ -175,9 +306,11 @@ async function admitPairedFollowUp(work: OwnedWork, pair: WorkSessionPairIds, re
       if (blocked) throw new WorkPairError(`${label}: ${blocked}`);
     } else {
       const binding = readNativeSessionBindingSync(sessionId);
-      if (lane === "CASEIQ" && (!binding || binding.userId !== userId || binding.workId !== workId ||
-          !parent.executionPath || path.relative(binding.workingDirectory, parent.executionPath) !== "" || !nativeSessionBindingHome(binding)) ||
-          lane === "CLI" && binding) {
+      if (
+        (slot.engine === "CASEIQ" && (!binding || binding.userId !== userId || binding.workId !== workId ||
+          !parent.executionPath || path.relative(binding.workingDirectory, parent.executionPath) !== "" || !nativeSessionBindingHome(binding))) ||
+        (slot.engine === "CLI" && binding)
+      ) {
         throw new WorkPairError(`${label}'s original Session binding is unavailable. No other Session was used.`);
       }
       if (!await copilotSessionHasHistory(sessionId)) {
@@ -188,41 +321,69 @@ async function admitPairedFollowUp(work: OwnedWork, pair: WorkSessionPairIds, re
       const activity = await getTerminalSessionActivity(sessionId, null);
       if (activity.active || activity.starting) throw new WorkPairError(`Close ${label}'s Terminal before sending.`);
     }
-    parents.push({ lane, parent, queue: laneActive.length > 0 });
+    parents.push({ slot, parent, queue: laneActive.length > 0 });
   }
   const attachments = request.attachmentIds.length
-    ? await resolveWorkAttachments(work, request.requestId, request.attachmentIds, true) : [];
-  return prisma.$transaction(parents.map(({ lane, parent, queue }) =>
-    prisma.run.create({ data: pairedRunData({ work, pair, lane, parent, queue,
-      id: pairedFollowUpId(workId, request.requestId, lane), prompt: request.prompt, attachments }) })));
+    ? await resolveWorkAttachments(work, request.requestId, request.attachmentIds, true)
+    : [];
+  return prisma.$transaction(
+    parents.map(({ slot, parent, queue }) =>
+      prisma.run.create({
+        data: slotRunData({
+          work,
+          slot,
+          parent,
+          queue,
+          useSlotConfig,
+          id: pairedFollowUpId(workId, request.requestId, slot.slotKey),
+          prompt: request.prompt,
+          attachments,
+        }),
+      }),
+    ),
+  );
 }
 
 export async function sendPairedFollowUp(userId: string, workId: string, request: PairedWorkFollowUp) {
   if (isCaseIqAuthenticationCommand(request.prompt)) {
-    throw new WorkPairError("Use Sign in to SupportIQ in the CaseIQ pane. The sign-in command is not sent to either Session.", 400);
+    throw new WorkPairError("Use Sign in to SupportIQ in the CaseIQ pane. The sign-in command is not sent to any Session.", 400);
   }
   return withRunStartLock([`work:${workId}`], async () => {
     const work = await ownedLocalWork(userId, workId);
-    const pair = work.sessionPair;
-    if (!pair) throw new WorkPairError("Start both Sessions before using paired Follow Up.");
-    const ids = pairedWorkLanes.map((lane) => pairedFollowUpId(workId, request.requestId, lane));
+    const allSlots = resolveWorkSessionSlots(work);
+    if (!allSlots) throw new WorkPairError("Start multiple Sessions before using multi-session Follow Up.");
+    const resolvedTargets = resolveRequestedTargets(work, request);
+    const allSlotKeys = allSlots.map((slot) => slot.slotKey);
+    const ids = allSlotKeys.map((key) => pairedFollowUpId(workId, request.requestId, key));
     const existing = await prisma.run.findMany({ where: { id: { in: ids } } });
     if (existing.length) {
-      if (existing.length !== request.targets.length || existing.some((run) => {
-        const target = request.targets.find(({ lane }) => pairedFollowUpId(workId, request.requestId, lane) === run.id);
-        return !target || run.trigger !== "FOLLOW_UP" || run.copilotSessionId !== pairedSessionId(pair, target.lane) ||
-          run.resumedFromRunId !== target.expectedParentRunId || run.promptSnapshot !== request.prompt ||
-          JSON.stringify(parseWorkAttachments(run.attachmentsJson).map(({ id }) => id)) !== JSON.stringify(request.attachmentIds);
-      })) throw new WorkPairError("This request ID already refers to a different paired message.");
-      existing.forEach((run) => assertLane(work, pair, run));
-      return receipt(pair, existing);
+      if (
+        existing.length !== resolvedTargets.length ||
+        existing.some((run) => {
+          const matched = resolvedTargets.find(({ slot }) => pairedFollowUpId(workId, request.requestId, slot.slotKey) === run.id);
+          return (
+            !matched ||
+            run.trigger !== "FOLLOW_UP" ||
+            run.copilotSessionId !== matched.slot.sessionId ||
+            run.resumedFromRunId !== matched.expectedParentRunId ||
+            run.promptSnapshot !== request.prompt ||
+            JSON.stringify(parseWorkAttachments(run.attachmentsJson).map(({ id }) => id)) !== JSON.stringify(request.attachmentIds)
+          );
+        })
+      ) {
+        throw new WorkPairError("This request ID already refers to a different paired message.");
+      }
+      existing.forEach((run) => assertSlotRun(work, run));
+      return receipt(work, existing);
     }
 
-    let runs;
+    let runs: Run[];
     try {
       if (work.status === "ARCHIVED") throw new WorkPairError("Restore this Work before sending to its Sessions.");
-      runs = await withRunStartLock(request.targets.map(({ lane }) => `session:${pairedSessionId(pair, lane)}`),
-        () => admitPairedFollowUp(work, pair, request));
+      runs = await withRunStartLock(
+        resolvedTargets.map(({ slot }) => `session:${slot.sessionId}`),
+        () => admitPairedFollowUp(work, request),
+      );
     } catch (error) {
       if (error instanceof WorkPairError || error instanceof WorkAttachmentError || error instanceof RunStartInProgressError) {
         throw new PairedAdmissionRejectedError(error.message, "status" in error ? error.status : 409, { cause: error });
@@ -230,6 +391,6 @@ export async function sendPairedFollowUp(userId: string, workId: string, request
       throw error;
     }
     enqueue(runs);
-    return receipt(pair, runs);
+    return receipt(work, runs);
   }, { checkWorkAuthentication: false });
 }

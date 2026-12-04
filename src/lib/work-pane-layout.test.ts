@@ -1,8 +1,10 @@
 import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 import {
-  applyPairedSessionSplit, keyboardPairedSessionSplit, measuredPairedSessionSplit, movedPairedSessionSplit,
-  PAIRED_SESSION_SPLIT_INITIALIZER, PAIRED_SESSION_SPLIT_KEY, pairedSessionSplitCssProperties, readPairedSessionSplit,
+  applyPairedSessionSplit, clampMultiSessionLaneWidth, defaultWorkPaneCollapsed, keyboardMultiSessionLaneWidth,
+  keyboardPairedSessionSplit, measuredPairedSessionSplit, movedMultiSessionLaneWidth, movedPairedSessionSplit,
+  multiSessionLaneWidthLimits, PAIRED_SESSION_SPLIT_INITIALIZER, PAIRED_SESSION_SPLIT_KEY,
+  pairedSessionSplitCssProperties, readMultiSessionLaneWidths, readPairedSessionSplit, readWorkPaneCollapsed,
   defaultWorkPaneWidths, keyboardWorkPaneWidth, movedWorkPaneWidth, readWorkPaneWidths, workPaneCssProperties,
   workPaneLimits, WORK_PANE_WIDTHS_INITIALIZER, WORK_PANE_WIDTHS_KEY,
 } from "./work-pane-layout";
@@ -148,4 +150,45 @@ describe("initial pane paint", () => {
     expect(invalid.setProperty).not.toHaveBeenCalled();
     expect(invalid.warn).toHaveBeenCalledOnce();
   });
+});
+
+describe("multi-session lane widths", () => {
+  it("moves, clamps, and keyboard-adjusts each session lane width independently", () => {
+    expect(clampMultiSessionLaneWidth(100)).toBe(multiSessionLaneWidthLimits.min);
+    expect(clampMultiSessionLaneWidth(5000)).toBe(multiSessionLaneWidthLimits.max);
+    expect(movedMultiSessionLaneWidth(460, 140)).toBe(600);
+    expect(movedMultiSessionLaneWidth(460, -500)).toBe(multiSessionLaneWidthLimits.min);
+    expect(keyboardMultiSessionLaneWidth(460, "ArrowRight")).toBe(484);
+    expect(keyboardMultiSessionLaneWidth(460, "ArrowLeft")).toBe(436);
+    expect(keyboardMultiSessionLaneWidth(460, "Home")).toBe(multiSessionLaneWidthLimits.min);
+    expect(keyboardMultiSessionLaneWidth(460, "End")).toBe(multiSessionLaneWidthLimits.max);
+    expect(keyboardMultiSessionLaneWidth(640, "Enter")).toBe(multiSessionLaneWidthLimits.initial);
+    expect(keyboardMultiSessionLaneWidth(460, "Tab")).toBeNull();
+  });
+
+  it("restores valid saved lane widths and rejects corrupt values", () => {
+    expect(readMultiSessionLaneWidths(null)).toEqual({});
+    expect(readMultiSessionLaneWidths('{"s1":620,"s2":100,"s3":9999}')).toEqual({
+      s1: 620,
+      s2: multiSessionLaneWidthLimits.min,
+      s3: multiSessionLaneWidthLimits.max,
+    });
+    expect(() => readMultiSessionLaneWidths("[400]")).toThrow();
+    expect(() => readMultiSessionLaneWidths('{"s1":"400px"}')).toThrow();
+    expect(() => readMultiSessionLaneWidths("bad json")).toThrow();
+  });
+});
+
+describe("Work pane collapsed state", () => {
+  it("defaults to both panels expanded and restores valid saved flags", () => {
+    expect(defaultWorkPaneCollapsed).toEqual({ left: false, right: false });
+    expect(readWorkPaneCollapsed(null)).toEqual({ left: false, right: false });
+    expect(readWorkPaneCollapsed('{"left":true,"right":false}')).toEqual({ left: true, right: false });
+    expect(readWorkPaneCollapsed('{"left":true,"right":true}')).toEqual({ left: true, right: true });
+  });
+
+  it.each(["null", "[]", '{"left":true}', '{"left":"true","right":false}', "bad"])(
+    "rejects invalid collapsed state: %s",
+    (value) => expect(() => readWorkPaneCollapsed(value)).toThrow(),
+  );
 });

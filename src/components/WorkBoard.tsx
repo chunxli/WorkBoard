@@ -26,7 +26,6 @@ import {
   Bot,
   Boxes,
   Check,
-  ChevronDown,
   Code2,
   Copy,
   FileText,
@@ -56,9 +55,12 @@ import RootDirectoryPicker, {
 } from "@/components/RootDirectoryPicker";
 import StatusBadge from "@/components/StatusBadge";
 import CaseIqRuntimeTag from "@/components/CaseIqRuntimeTag";
-import WorkExecutionFields, {
-  workExecutionSettingsPayload,
-} from "@/components/WorkExecutionFields";
+import { workExecutionSettingsPayload } from "@/components/WorkExecutionFields";
+import WorkLaunchSessionsEditor, {
+  launchSessionToStartSpec,
+  summarizeLaunchSessions,
+  type LaunchSessionDraft,
+} from "@/components/WorkLaunchSessionsEditor";
 import {
   type ExecutionDefaultsValue,
   newWorkExecutionSettingsValue,
@@ -73,6 +75,7 @@ type Initialization = "USE_PATH" | "COPY_REPO";
 
 interface WorkSummary {
   paired?: boolean;
+  sessionSummaryLabel?: string;
   id: string;
   name: string;
   directoryPath: string;
@@ -166,15 +169,18 @@ export default function WorkBoard({
   const promptImportRequest = useRef(0);
   const [initialization, setInitialization] = useState<Initialization>("USE_PATH");
   const [sourceRepoId, setSourceRepoId] = useState(resources[0]?.id ?? "");
-  const [executionSettings, setExecutionSettings] = useState(
-    newWorkExecutionSettingsValue(executionDefaults)
-  );
+  const defaultExecutionSettings = newWorkExecutionSettingsValue(executionDefaults);
+  const [launchSessions, setLaunchSessions] = useState<LaunchSessionDraft[]>(() => [
+    { id: "session-1", label: "", settings: defaultExecutionSettings },
+  ]);
+  const primaryExecutionSettings = launchSessions[0]?.settings ?? defaultExecutionSettings;
+  const isMultiSessionLaunch = launchSessions.length >= 2;
   const [browsingDirectory, setBrowsingDirectory] = useState(false);
   const [copyConfirmationPath, setCopyConfirmationPath] = useState<string | null>(null);
   const [copyingFolder, setCopyingFolder] = useState(false);
   const [copiedFolderPath, setCopiedFolderPath] = useState<string | null>(null);
   const [openingCopiedFolder, setOpeningCopiedFolder] = useState(false);
-  const [submitting, setSubmitting] = useState<"create" | "run" | "terminal" | "paired" | null>(null);
+  const [submitting, setSubmitting] = useState<"create" | "run" | "terminal" | "paired" | "multi" | null>(null);
   const attachments = useMessageAttachments();
   const createdWork = useRef<CreatedWorkDraft | null>(null);
   const [createdWorkId, setCreatedWorkId] = useState<string | null>(null);
@@ -457,12 +463,17 @@ export default function WorkBoard({
     if (submissionBusy.current) return;
     submissionBusy.current = true;
     const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
-    const action = submitter?.value === "create" || submitter?.value === "terminal" || submitter?.value === "paired"
-      ? submitter.value
-      : "run";
+    const rawValue = submitter?.value;
+    const action =
+      rawValue === "create" || rawValue === "terminal" || rawValue === "paired" || rawValue === "multi"
+        ? rawValue
+        : isMultiSessionLaunch
+          ? "multi"
+          : "run";
     setSubmitting(action);
     setError(null);
     try {
+      const multiSpecs = action === "multi" ? launchSessions.map(launchSessionToStartSpec) : null;
       const body = await prepareNewWork({
         previous: createdWork.current,
         hasAttachments: attachments.files.length > 0,
@@ -477,18 +488,31 @@ export default function WorkBoard({
           prompt: prompt.trim() || (attachments.files.length ? "Please review the attached files." : ""),
           initialization,
           sourceRepoId: initialization === "COPY_REPO" ? sourceRepoId : null,
-          ...workExecutionSettingsPayload(executionSettings),
+          ...workExecutionSettingsPayload(primaryExecutionSettings),
           ...(action === "paired" ? { startMode: "paired" as const } : {}),
+          ...(action === "multi"
+            ? {
+                startMode: "multi" as const,
+                requiresCaseIq: multiSpecs?.some((spec) => spec.engine === "CASEIQ") ?? false,
+              }
+            : {}),
         },
       });
-      if (action === "run" || action === "paired") {
-        const runResponse = await fetch(`/api/works/${body.id}/${action === "paired" ? "paired-sessions" : "run"}`, {
+      if (action === "run" || action === "paired" || action === "multi") {
+        const useMultiEndpoint = action === "paired" || action === "multi";
+        const runResponse = await fetch(`/api/works/${body.id}/${useMultiEndpoint ? "paired-sessions" : "run"}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(action === "paired" ? { action: "start" } : {
-            engine: executionSettings.defaultEngine,
-            conflictMode: "DIRECT",
-          }),
+          body: JSON.stringify(
+            action === "multi"
+              ? { action: "start", sessions: multiSpecs }
+              : action === "paired"
+                ? { action: "start" }
+                : {
+                    engine: primaryExecutionSettings.defaultEngine,
+                    conflictMode: "DIRECT",
+                  },
+          ),
         });
         if (!runResponse.ok) {
           const runBody = await runResponse.json().catch(() => ({}));
@@ -918,7 +942,7 @@ export default function WorkBoard({
               <p className="text-xs text-neutral-500">
                 Paste images, drop files, or Add files. Up to 10 files, 25 MiB each, 100 MiB total.
                 Files are saved with the Work before it starts. Interactive Terminal receives file paths;
-                use Create &amp; Run or Create &amp; Run Both to send attachments.
+                use Create &amp; Run or Create &amp; Run Both (CLI + CaseIQ) to send attachments.
               </p>
               <PromptFileStrip directory={directoryContents} error={promptInsertionError}
                 disabled={submitting !== null || copyingFolder || loadingFolderPrompt || promptComposing}
@@ -927,15 +951,13 @@ export default function WorkBoard({
           </div>
         </div>
 
-        <details className="group border-t border-neutral-800">
-          <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3 text-xs font-medium text-neutral-500 hover:bg-neutral-800/40 hover:text-neutral-200 sm:px-5">
-            <ChevronDown size={14} className="transition-transform group-open:rotate-180" aria-hidden="true" />
-            Advanced settings
-          </summary>
-          <div className="space-y-4 border-t border-neutral-800 bg-neutral-950/30 px-4 py-4 sm:px-5">
-            <WorkExecutionFields value={executionSettings} onChange={setExecutionSettings} />
-          </div>
-        </details>
+        <WorkLaunchSessionsEditor
+          sessions={launchSessions}
+          defaultSettings={defaultExecutionSettings}
+          canMultiSession={canOpenExplorer}
+          disabled={draftDisabled || copyingFolder}
+          onChange={setLaunchSessions}
+        />
         </fieldset>
 
         {createdWorkId && <p role="status" className="px-5 py-2 text-xs text-neutral-400">
@@ -944,21 +966,36 @@ export default function WorkBoard({
         </p>}
         {error && <p role="alert" className="border-t border-red-900/50 bg-red-950/20 px-5 py-3 text-sm text-red-300">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2 border-t border-neutral-800 bg-neutral-950/30 px-4 py-4 sm:px-5">
-          <button
-            type="submit"
-            value="run"
-            disabled={submitting !== null || copyingFolder}
-            className="order-3 flex items-center gap-2 rounded-md bg-emerald-400 px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] shadow-[0_8px_24px_rgba(67,209,158,0.14)] hover:-translate-y-px hover:bg-emerald-300 disabled:translate-y-0 disabled:opacity-50"
-          >
-            <Play size={15} fill="currentColor" aria-hidden="true" />
-            {submitting === "run" ? "Creating & starting..." : "Create & Run"}
-          </button>
-          {canOpenExplorer && <button type="submit" value="paired" disabled={submitting !== null || copyingFolder}
-            className="ui-secondary-button order-2 min-h-10 px-4 py-2.5 font-semibold"
+          {isMultiSessionLaunch ? (
+            <button
+              type="submit"
+              value="multi"
+              disabled={submitting !== null || copyingFolder}
+              title={`Start ${launchSessions.length} parallel Sessions (${summarizeLaunchSessions(launchSessions)}) with independent output folders and model/Advanced settings.`}
+              className="order-4 flex items-center gap-2 rounded-md bg-emerald-400 px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] shadow-[0_8px_24px_rgba(67,209,158,0.14)] hover:-translate-y-px hover:bg-emerald-300 disabled:translate-y-0 disabled:opacity-50"
+            >
+              <Play size={15} fill="currentColor" aria-hidden="true" />
+              {submitting === "multi"
+                ? `Starting ${launchSessions.length} Sessions...`
+                : `Create & Run ${launchSessions.length} Sessions`}
+            </button>
+          ) : (
+            <button
+              type="submit"
+              value="run"
+              disabled={submitting !== null || copyingFolder}
+              className="order-4 flex items-center gap-2 rounded-md bg-emerald-400 px-4 py-2.5 text-sm font-bold text-[var(--on-accent)] shadow-[0_8px_24px_rgba(67,209,158,0.14)] hover:-translate-y-px hover:bg-emerald-300 disabled:translate-y-0 disabled:opacity-50"
+            >
+              <Play size={15} fill="currentColor" aria-hidden="true" />
+              {submitting === "run" ? "Creating & starting..." : "Create & Run"}
+            </button>
+          )}
+          {canOpenExplorer && !isMultiSessionLaunch && <button type="submit" value="paired" disabled={submitting !== null || copyingFolder}
+            className="ui-paired-button order-3 min-h-10 px-4 py-2.5 font-semibold"
             title="Start Copilot CLI and CaseIQ with the same Prompt and attachments. Each Session gets its own output folder.">
-            {submitting === "paired" ? "Starting both Sessions..." : "Create & Run Both"}
+            {submitting === "paired" ? "Starting both Sessions..." : "Create & Run Both (CLI + CaseIQ)"}
           </button>}
-          {canOpenExplorer && executionSettings.defaultEngine !== "CASEIQ" && (
+          {canOpenExplorer && !isMultiSessionLaunch && primaryExecutionSettings.defaultEngine !== "CASEIQ" && (
             <button
               type="submit"
               value="terminal"
@@ -1379,9 +1416,17 @@ function SortableWorkCard({
       </div>
 
       <div className="mt-4 flex flex-wrap items-center gap-2 text-[11px] text-neutral-500">
-        {work.paired ? <span className="rounded-md border border-neutral-800 bg-neutral-950/35 px-2 py-1 font-mono">Copilot CLI + CaseIQ</span>
-          : work.defaultEngine === "CASEIQ" ? <CaseIqRuntimeTag title="Default runtime: CaseIQ" />
-          : <span className="rounded-md border border-neutral-800 bg-neutral-950/35 px-2 py-1 font-mono">{work.defaultEngine}</span>}
+        {work.paired ? (
+          <span className="rounded-md border border-neutral-800 bg-neutral-950/35 px-2 py-1 font-mono">
+            {work.sessionSummaryLabel ?? "Copilot CLI + CaseIQ"}
+          </span>
+        ) : work.defaultEngine === "CASEIQ" ? (
+          <CaseIqRuntimeTag title="Default runtime: CaseIQ" />
+        ) : (
+          <span className="rounded-md border border-neutral-800 bg-neutral-950/35 px-2 py-1 font-mono">
+            {work.defaultEngine}
+          </span>
+        )}
         <span
           className="inline-flex min-w-0 max-w-44 items-center gap-1 rounded-md border border-neutral-800 bg-neutral-950/35 px-2 py-1 font-mono"
           title={work.latestModels.length > 0 ? work.latestModels.join(", ") : "Automatic model selection"}

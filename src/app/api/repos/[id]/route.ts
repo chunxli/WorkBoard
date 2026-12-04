@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { updateRepoSchema } from "@/lib/validation";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
+import { createRepoSchema, updateRepoSchema } from "@/lib/validation";
 import { getSessionUserId } from "@/lib/session";
 
 export async function PATCH(
@@ -15,6 +16,25 @@ export async function PATCH(
   const parsed = updateRepoSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+  }
+
+  const existing = await prisma.repo.findFirst({ where: { id, userId } });
+  if (!existing) return NextResponse.json({ error: "Not found" }, { status: 404 });
+
+  const merged = createRepoSchema.safeParse({
+    name: parsed.data.name ?? existing.name,
+    sourceType: parsed.data.sourceType ?? existing.sourceType,
+    location: parsed.data.location ?? existing.location,
+    defaultBranch: parsed.data.defaultBranch ?? existing.defaultBranch,
+  });
+  if (!merged.success) {
+    return NextResponse.json({ error: merged.error.flatten() }, { status: 400 });
+  }
+  if (merged.data.sourceType === "LOCAL_PATH" && !localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json(
+      { error: "Local filesystem repositories are only available on loopback" },
+      { status: 403 }
+    );
   }
 
   try {

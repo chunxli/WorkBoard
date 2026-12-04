@@ -47,11 +47,21 @@ function WorkPaneDivider({ side, paneId, width, preview, commit }: {
   />;
 }
 
-export default function WorkWorkspace({ sidebar, sidebarId, files, filesId, children }: {
+export default function WorkWorkspace({
+  sidebar,
+  sidebarId,
+  files,
+  filesId,
+  leftCollapsed = false,
+  rightCollapsed = false,
+  children,
+}: {
   sidebar: ReactNode;
   sidebarId: string;
   files: ReactNode;
   filesId: string;
+  leftCollapsed?: boolean;
+  rightCollapsed?: boolean;
   children: ReactNode;
 }) {
   const hasSidebar = Boolean(sidebar);
@@ -89,8 +99,12 @@ export default function WorkWorkspace({ sidebar, sidebarId, files, filesId, chil
   if (draftWidths.left !== null) style[workPaneCssProperties.left] = `${draftWidths.left}px`;
   if (draftWidths.right !== null) style[workPaneCssProperties.right] = `${draftWidths.right}px`;
 
-  return <div className={hasSidebar ? `work-workspace-grid${files ? " has-files" : ""}` : undefined}
-    style={hasSidebar ? style : undefined}>
+  return <div
+    className={hasSidebar ? `work-workspace-grid${files ? " has-files" : ""}` : undefined}
+    data-left-collapsed={hasSidebar && leftCollapsed ? "true" : undefined}
+    data-right-collapsed={hasSidebar && files && rightCollapsed ? "true" : undefined}
+    style={hasSidebar ? style : undefined}
+  >
     {sidebar}
     {hasSidebar && <WorkPaneDivider side="left" paneId={sidebarId} width={left} preview={preview} commit={commit} />}
     {children}

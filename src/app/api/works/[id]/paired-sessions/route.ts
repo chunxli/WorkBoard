@@ -13,7 +13,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const host = request.headers.get("host") ?? request.nextUrl.host;
   const origin = request.headers.get("origin");
-  if ((origin && origin !== `${request.nextUrl.protocol}//${host}`) || !localTerminalAvailable(host)) {
+  if (
+    (origin && origin !== `${request.nextUrl.protocol}//${host}`) ||
+    !localTerminalAvailable(host, process.env, request.headers.get("x-forwarded-host"))
+  ) {
     return NextResponse.json({ error: "Paired Sessions require the local Windows Work Board." }, { status: 403 });
   }
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
@@ -23,7 +26,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
   if (!parsed.success) return NextResponse.json({ error: "Invalid paired Session request." }, { status: 400 });
   const { id } = await params;
   try {
-    const result = parsed.data.action === "start" ? await startPairedWork(userId, id) : await sendPairedFollowUp(userId, id, parsed.data);
+    const result =
+      parsed.data.action === "start"
+        ? await startPairedWork(userId, id, parsed.data.sessions)
+        : await sendPairedFollowUp(userId, id, parsed.data);
     return NextResponse.json(result, { status: 202 });
   } catch (error) {
     if (error instanceof PairedAdmissionRejectedError) {

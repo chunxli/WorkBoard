@@ -1,16 +1,57 @@
 "use client";
 
-import { isValidElement, useContext, useMemo, type ReactNode } from "react";
-import type { Components, ExtraProps } from "react-markdown";
+import { isValidElement, useCallback, useContext, useMemo, type ReactNode } from "react";
+import { type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import type { ConversationEvent } from "@/lib/session-conversation";
+import type { PairedWorkLane } from "@/lib/work-session-pair";
 import MarkdownResult from "@/components/MarkdownResult";
 import CopyableCodeBlock from "@/components/CopyableCodeBlock";
 import { ConversationLinePin, ConversationPinsContext } from "@/components/ConversationPins";
+import {
+  shouldOpenConversationLinkInNewTab,
+  transformConversationImageSrc,
+  transformConversationLinkHref,
+} from "@/lib/conversation-links";
 
-export default function ConversationMarkdown({ event, compact = false }: { event: ConversationEvent; compact?: boolean }) {
+export function ConversationLink({ href, children }: { href?: string; children?: ReactNode }) {
+  if (!href) return <span>{children}</span>;
+  const newTab = shouldOpenConversationLinkInNewTab(href);
+  return (
+    <a href={href} {...(newTab ? { target: "_blank", rel: "noopener noreferrer" } : {})}>
+      {children}
+    </a>
+  );
+}
+
+export default function ConversationMarkdown({
+  event,
+  compact = false,
+  workId,
+  sessionId,
+  lane,
+  slotKey,
+}: {
+  event: ConversationEvent;
+  compact?: boolean;
+  workId?: string;
+  sessionId?: string | null;
+  lane?: PairedWorkLane;
+  slotKey?: string;
+}) {
   const context = useContext(ConversationPinsContext);
   const activePin = context?.activePin;
+  const urlTransform = useCallback<UrlTransform>(
+    (value, key) =>
+      key === "src"
+        ? transformConversationImageSrc(value, { workId, sessionId, lane, slotKey })
+        : transformConversationLinkHref(value, { workId, sessionId, lane, slotKey }),
+    [workId, sessionId, lane, slotKey],
+  );
   const components = useMemo<Components>(() => {
+    const linkComponents: Components = {
+      a: ({ href, children }) => <ConversationLink href={href}>{children}</ConversationLink>,
+    };
+    if (!context) return linkComponents;
     const active = (line: number) => activePin?.eventId === event.id && activePin.line === line;
     const block = (Tag: "p" | "h1" | "h2" | "h3" | "h4" | "li") => function Block({ node, children }: ExtraProps & { children?: ReactNode }) {
       const line = node?.position?.start.line;
@@ -22,6 +63,7 @@ export default function ConversationMarkdown({ event, compact = false }: { event
       </Tag>;
     };
     return {
+      ...linkComponents,
       p: block("p"), h1: block("h1"), h2: block("h2"), h3: block("h3"), h4: block("h4"), li: block("li"),
       pre: ({ node, children }) => {
         if (!isValidElement<{ children: ReactNode; className?: string }>(children) || typeof children.props.children !== "string" || !node?.position) {
@@ -43,6 +85,6 @@ export default function ConversationMarkdown({ event, compact = false }: { event
         </CopyableCodeBlock>;
       },
     };
-  }, [event, activePin]);
-  return <MarkdownResult content={event.text} compact={compact} copyCodeBlocks components={context ? components : undefined} />;
+  }, [context, event, activePin]);
+  return <MarkdownResult content={event.text} compact={compact} copyCodeBlocks urlTransform={urlTransform} components={components} />;
 }

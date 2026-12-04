@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -381,5 +381,87 @@ describe("Work directory contract", () => {
     expect(path.resolve(copyCommon.trim()).toLowerCase()).not.toBe(
       path.resolve(sourceCommon.trim()).toLowerCase()
     );
+  });
+
+  it("rejects a forged .git pointer file that is not a registered linked worktree", async () => {
+    const root = await temporaryDirectory();
+    const targetRepo = path.join(root, "target-repo");
+    const untrustedFolder = path.join(root, "untrusted");
+    await mkdir(targetRepo);
+    await mkdir(untrustedFolder);
+    await executeFile("git", ["init"], { cwd: targetRepo });
+    await executeFile("git", ["config", "user.email", "workboard@example.test"], { cwd: targetRepo });
+    await executeFile("git", ["config", "user.name", "Work Board"], { cwd: targetRepo });
+    await writeFile(path.join(targetRepo, "secret.txt"), "private\n", "utf8");
+    await executeFile("git", ["add", "."], { cwd: targetRepo });
+    await executeFile("git", ["commit", "-m", "init"], { cwd: targetRepo });
+
+    await writeFile(
+      path.join(untrustedFolder, ".git"),
+      `gitdir: ${path.join(targetRepo, ".git").replaceAll("\\", "/")}\n`,
+      "utf8",
+    );
+
+    await expect(copyWorkToNumberedSibling(untrustedFolder)).rejects.toThrow(/worktree|permitted/i);
+  });
+
+  it("refuses redirected .workboard junctions and scrubs secrets from result.md artifacts", async () => {
+    const root = await temporaryDirectory();
+    const workDir = path.join(root, "work");
+    const outsideBoard = path.join(root, "outside-board");
+    await mkdir(workDir);
+    await mkdir(outsideBoard);
+    await symlink(
+      outsideBoard,
+      path.join(workDir, ".workboard"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    if (process.platform === "win32") {
+      await expect(
+        provisionWorkDirectory({
+          workId: "junc-work",
+          name: "Junction Test",
+          directoryPath: workDir,
+          prompt: "Hello",
+        }),
+      ).rejects.toThrow(/redirected/i);
+    }
+
+    const { finalizeWorkRunArtifacts, getWorkRunArtifactPaths, prepareRunArtifacts } = await import("./run-artifacts");
+    const cleanWork = path.join(root, "clean-work");
+    await mkdir(cleanWork);
+    const paths = getWorkRunArtifactPaths(cleanWork, "run-sec-1");
+    const snap = {
+      schemaVersion: 1 as const,
+      runId: "run-sec-1",
+      workId: "w1",
+      workName: "Clean",
+      promptFileName: "PROMPT.md",
+      prompt: "Task",
+      promptHash: "h1",
+      engine: "SDK" as const,
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      executionPath: cleanWork,
+      concurrencyMode: "DIRECT",
+      status: "SUCCESS",
+      startedAt: null,
+      finishedAt: null,
+      exitCode: 0,
+      errorMessage: null,
+      gitBeforeTree: null,
+      gitAfterTree: null,
+    };
+    await prepareRunArtifacts(paths, snap);
+    await finalizeWorkRunArtifacts({
+      paths,
+      snapshot: snap,
+      finalOutput: "Result with ghp_1234567890abcdefghijklmnopqrstuvwx and Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload",
+      diff: "",
+    });
+    const savedResult = await readFile(paths.result, "utf8");
+    expect(savedResult).not.toContain("ghp_1234567890");
+    expect(savedResult).not.toContain("secretpayload");
+    expect(savedResult).toContain("[redacted-token]");
   });
 });

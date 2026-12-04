@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 /** @param {import("node:child_process").ChildProcess} child */
@@ -33,9 +34,12 @@ export async function stopOwnedProcess(child) {
         }
       }
     `;
+    const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+    const system32 = path.join(systemRoot, "System32");
+    const powerShellExe = path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
     await new Promise((resolve, reject) => {
-      execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
-        { windowsHide: true, timeout: 15000 }, (error) => error ? reject(error) : resolve(undefined));
+      execFile(powerShellExe, ["-NoProfile", "-NonInteractive", "-Command", script],
+        { cwd: system32, windowsHide: true, timeout: 15000 }, (error) => error ? reject(error) : resolve(undefined));
     });
     return;
   }

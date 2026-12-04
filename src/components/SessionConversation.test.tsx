@@ -13,6 +13,7 @@ import SessionConversation, {
 import { normalizeConversationEvent, type ConversationEvent } from "@/lib/session-conversation";
 import { conversationTimeline, conversationToolActivityAt, withPendingFollowUp } from "@/lib/conversation-activity";
 import * as authentication from "./CaseIqAuthenticationPanel";
+import * as toolPermissionsModule from "./CaseIqToolPermissionsPanel";
 import { CaseIqStartupFeedback } from "./CaseIqStartupStatus";
 import { computeSavedPromptsFloatingStyle, SavedPromptsPanel } from "./ComposerSavedPrompts";
 
@@ -101,6 +102,8 @@ describe("session conversation toolbar", () => {
     expect(markup.indexOf('aria-label="Resize Work sidebar"')).toBeLessThan(markup.indexOf('id="session-follow-up"'));
     expect(markup.indexOf('id="session-follow-up"')).toBeLessThan(markup.indexOf('aria-label="Resize Work files"'));
     expect(markup.indexOf('aria-label="Resize Work files"')).toBeLessThan(markup.indexOf(`id="${right?.[1]}"`));
+    expect(markup).toContain('aria-label="Collapse left panel"');
+    expect(markup).toContain('aria-label="Collapse Work files panel"');
   });
 
   it("omits dividers for embedded Conversations and keeps only the sidebar divider without a files pane", () => {
@@ -154,15 +157,82 @@ describe("session conversation toolbar", () => {
 
   it("opens a linked Work MCP tab without unmounting the conversation or composer", () => {
     navigation.query = "panel=mcp";
-    const markup = renderToStaticMarkup(<SessionConversation workId="work" runId="run" runtimeEngine="CASEIQ"
-      initialLog="" isLive={false} historySync={false} outputFormat="json"
-      workHeader={<h1>Synthetic Work</h1>}
-      panels={[{ id: "mcp", label: "MCP configuration", content: <p>Current Work MCP settings</p> }]} />);
-    expect(markup).toMatch(/role="tab"[^>]*aria-selected="true"[^>]*>MCP configuration<\/button>/);
-    expect(markup).toMatch(/role="tabpanel"[^>]*hidden=""[^>]*>[\s\S]*aria-label="CaseIQ access controls"/);
-    expect(markup).toContain("Current Work MCP settings");
-    expect(markup).toContain('id="session-follow-up"');
-    expect(markup).toContain('type="button" class="ui-subtle-button">MCP configuration</button>');
+    const permissionsSpy = vi.spyOn(toolPermissionsModule, "useCaseIqToolPermissions").mockReturnValue({
+      status: {
+        sessionId: "synthetic",
+        available: true,
+        blockedReason: null,
+        servers: [{ serverName: "SupportIQ", autoApprove: false, tools: [{ name: "case_get", approved: false, managed: false }] }],
+      },
+      error: null, busy: null, notice: null, loading: false, checking: false, checkedAt: null,
+      configurationHref: "/work/work?panel=mcp",
+      decide: vi.fn(), approveRequested: vi.fn(), setAutomatic: vi.fn(), refreshManually: vi.fn(),
+    });
+    try {
+      const markup = renderToStaticMarkup(<SessionConversation workId="work" runId="run" runtimeEngine="CASEIQ"
+        initialLog="" isLive={false} historySync={false} outputFormat="json"
+        workHeader={<h1>Synthetic Work</h1>}
+        panels={[{ id: "mcp", label: "MCP configuration", content: <p>Current Work MCP settings</p> }]} />);
+      expect(markup).toMatch(/role="tab"[^>]*aria-selected="true"[^>]*>MCP configuration<\/button>/);
+      expect(markup).toMatch(/role="tabpanel"[^>]*hidden=""[^>]*>[\s\S]*aria-label="CaseIQ access controls"/);
+      expect(markup).toContain("Current Work MCP settings");
+      expect(markup).toContain('id="session-follow-up"');
+      expect(markup).toContain('type="button" class="ui-subtle-button">MCP configuration</button>');
+    } finally {
+      permissionsSpy.mockRestore();
+    }
+  });
+
+  it("hides SupportIQ sign-in and MCP tool approval banners by default when idle or pending startup", () => {
+    const authSpy = vi.spyOn(authentication, "useCaseIqAuthentication").mockReturnValue({
+      status: { available: true, blockedReason: null, authenticationVerified: false, operation: null },
+      error: null, opening: false, stoppingRuns: false, uncertain: false, checking: false, checkedAt: null, trustWorkFolder: true,
+      commandCopied: false, clipboardError: null, reserved: false, setTrustWorkFolder: vi.fn(),
+      cleaningCredentials: false, credentialNotice: null, cleanCredentials: vi.fn(),
+      copyCommand: vi.fn(), refresh: vi.fn(), refreshManually: vi.fn(), start: vi.fn(), stopAndStart: vi.fn(), reportError: vi.fn(),
+    });
+    const permSpy = vi.spyOn(toolPermissionsModule, "useCaseIqToolPermissions").mockReturnValue({
+      status: {
+        sessionId: "synthetic",
+        available: true,
+        blockedReason: null,
+        servers: [{ serverName: "SupportIQ", autoApprove: true, tools: [] }],
+      },
+      error: null, busy: null, notice: null, loading: false, checking: false, checkedAt: null,
+      configurationHref: "/work/work?panel=mcp",
+      decide: vi.fn(), approveRequested: vi.fn(), setAutomatic: vi.fn(), refreshManually: vi.fn(),
+    });
+    try {
+      const idleMarkup = renderToStaticMarkup(<SessionConversation workId="work" runId="run" runtimeEngine="CASEIQ"
+        initialLog="" isLive={false} historySync={false} outputFormat="json" />);
+      expect(idleMarkup).not.toContain('aria-label="CaseIQ access controls"');
+      expect(idleMarkup).not.toContain("SupportIQ sign-in");
+      expect(idleMarkup).not.toContain("MCP tool approvals");
+
+      // Transient binding unavailable error while a live CaseIQ Run is starting stays hidden too
+      authSpy.mockReturnValueOnce({
+        status: null,
+        error: "The original CaseIQ binding is unavailable. No other session will be used.",
+        opening: false, stoppingRuns: false, uncertain: false, checking: false, checkedAt: null, trustWorkFolder: true,
+        commandCopied: false, clipboardError: null, reserved: false, setTrustWorkFolder: vi.fn(),
+        cleaningCredentials: false, credentialNotice: null, cleanCredentials: vi.fn(),
+        copyCommand: vi.fn(), refresh: vi.fn(), refreshManually: vi.fn(), start: vi.fn(), stopAndStart: vi.fn(), reportError: vi.fn(),
+      });
+      permSpy.mockReturnValueOnce({
+        status: null,
+        error: "The original CaseIQ binding is unavailable. No other session will be used.",
+        busy: null, notice: null, loading: false, checking: false, checkedAt: null,
+        configurationHref: "/work/work?panel=mcp",
+        decide: vi.fn(), approveRequested: vi.fn(), setAutomatic: vi.fn(), refreshManually: vi.fn(),
+      });
+      const pendingMarkup = renderToStaticMarkup(<SessionConversation workId="work" runId="run" runtimeEngine="CASEIQ"
+        initialLog="" isLive awaitingRunStart historySync={false} outputFormat="json" />);
+      expect(pendingMarkup).not.toContain('aria-label="CaseIQ access controls"');
+      expect(pendingMarkup).not.toContain("Needs attention");
+    } finally {
+      authSpy.mockRestore();
+      permSpy.mockRestore();
+    }
   });
 
   it("ignores a panel link that is not available in the Work", () => {
@@ -273,10 +343,53 @@ describe("session conversation toolbar", () => {
     expect(markup).not.toContain('aria-label="CaseIQ Run startup status"');
   });
 
+  const emptyLoadedConversation = {
+    sessionId: "startup-session",
+    anchorRunId: "startup-run",
+    continuationParentRunId: null,
+    events: [],
+    runs: [],
+    nextCursor: null,
+    previousCursor: null,
+    hasMore: false,
+    hasEarlier: false,
+    incompleteTail: false,
+    revision: null,
+    historyAvailable: false,
+    historyUnavailableReason: null,
+    sessionUsage: null,
+    canFollowUp: false,
+    canQueue: false,
+    queueParentRunId: null,
+    queueBlockedReason: null,
+    queuedMessageCount: 0,
+    queuedMessages: [],
+    blockedReason: null,
+    terminalActive: false,
+    canSteer: false,
+    steeringRunId: null,
+    steeringBlockedReason: null,
+    steeringMessages: [],
+    promptHash: null,
+    pendingPrompt: null,
+  };
+
+  it("shows only the loading indicator without flashing Run startup and output while conversation history is still loading", () => {
+    const markup = renderToStaticMarkup(<SessionConversation
+      workId="settled-work" runId="settled-run" runtimeEngine="CLI"
+      initialLog={'{"type":"assistant.idle","data":{}}'}
+      isLive={false} historySync={false} outputFormat="json"
+    />);
+    expect(markup).toContain("Loading conversation...");
+    expect(markup).not.toContain('aria-label="Run startup and output"');
+    expect(markup).not.toContain("assistant.idle");
+  });
+
   it.each(["CLI", "SDK", "CASEIQ"] as const)("shows actual %s startup output in the default Conversation before messages exist", (runtimeEngine) => {
     const markup = renderToStaticMarkup(<SessionConversation
       workId="startup-work" runId="startup-run" runtimeEngine={runtimeEngine}
       initialLog="[setup] Synthetic dependency and authentication preparation"
+      initialData={emptyLoadedConversation}
       isLive historySync={false} outputFormat="json"
     />);
     expect(markup).toContain('aria-label="Run startup and output"');
@@ -290,6 +403,7 @@ describe("session conversation toolbar", () => {
     const markup = renderToStaticMarkup(<SessionConversation
       workId="startup-work" runId="startup-run" runtimeEngine="CASEIQ"
       initialLog="[setup] Synthetic package authorization required"
+      initialData={emptyLoadedConversation}
       isLive={false} historySync={false} outputFormat="json"
       runError={<p role="alert">Synthetic initialization timed out before the Prompt process started.</p>}
     />);
@@ -684,7 +798,7 @@ describe("session conversation messages", () => {
     expect(markup).toContain("session.usage_checkpoint");
   });
 
-  it("keeps a failed call visible in the collapsed group summary", () => {
+  it("keeps only the failed status segment red in the collapsed group summary while keeping prefix counts neutral", () => {
     const timeline = conversationTimeline([
       normalizeConversationEvent({ type: "tool.execution_start", data: { toolName: "rg", toolCallId: "query" } }, "source", 0)!,
       normalizeConversationEvent({ type: "tool.execution_complete", data: { toolCallId: "query", success: false, result: "Full tool error" } }, "source", 1)!,
@@ -692,10 +806,21 @@ describe("session conversation messages", () => {
     ]);
     const markup = renderToStaticMarkup(<ConversationTimelineEntries timeline={timeline} workId="work" isLive={false} />);
     const summary = markup.slice(markup.indexOf("<summary"), markup.indexOf("</summary>"));
-    expect(summary).toContain("text-red-400");
-    expect(summary).toContain("1 failed");
-    expect(summary).toContain("Failed");
+    const summaryTag = summary.slice(0, summary.indexOf(">") + 1);
+    expect(summaryTag).toContain("text-neutral-400");
+    expect(summaryTag).not.toContain("text-red-400");
+    expect(summary).toContain('1 tool · 3 events · <span class="text-red-400">Failed · 1 failed</span>');
     expect(markup).not.toContain("Full tool error");
+
+    const liveTimeline = conversationTimeline([
+      normalizeConversationEvent({ type: "tool.execution_start", data: { toolName: "kusto", toolCallId: "t1" } }, "source", 0)!,
+      normalizeConversationEvent({ type: "tool.execution_complete", data: { toolCallId: "t1", success: false } }, "source", 1)!,
+      normalizeConversationEvent({ type: "tool.execution_start", data: { toolName: "view", toolCallId: "t2" } }, "source", 2)!,
+    ]);
+    const liveMarkup = renderToStaticMarkup(<ConversationTimelineEntries timeline={liveTimeline} workId="work" isLive />);
+    const liveSummary = liveMarkup.slice(liveMarkup.indexOf("<summary"), liveMarkup.indexOf("</summary>"));
+    expect(liveSummary.slice(0, liveSummary.indexOf(">") + 1)).not.toContain("text-red-400");
+    expect(liveSummary).toContain('2 tools · 3 events · Running<span class="text-red-400"> · 1 failed</span>');
   });
 
   it("renders adjacent completed calls in one closed summary with each tool available inside", () => {
@@ -715,7 +840,7 @@ describe("session conversation messages", () => {
     expect(markup.indexOf('title="rg"')).toBeGreaterThan(markup.indexOf('title="view"'));
   });
 
-  it("folds consecutive completed and failed tool turns into one closed summary with total failure count", () => {
+  it("folds consecutive completed and failed tool turns into one closed summary with neutral counts and red failure segment", () => {
     const events = [
       { type: "tool.execution_complete", data: { toolCallId: "t1", toolName: "view", success: true } },
       { type: "assistant.turn_end" },
@@ -731,8 +856,10 @@ describe("session conversation messages", () => {
     expect(markup.match(/class="work-activity-group\b/g)).toHaveLength(1);
     expect(markup).not.toMatch(/<details class="work-activity-group[^>]*\sopen(?:=|\s|>)/);
     const summary = markup.slice(markup.indexOf("<summary"), markup.indexOf("</summary>"));
-    expect(summary).toContain("text-red-400");
-    expect(summary).toContain("3 tools · 8 events · Failed · 1 failed");
+    const summaryTag = summary.slice(0, summary.indexOf(">") + 1);
+    expect(summaryTag).toContain("text-neutral-400");
+    expect(summaryTag).not.toContain("text-red-400");
+    expect(summary).toContain('3 tools · 8 events · <span class="text-red-400">Failed · 1 failed</span>');
   });
 });
 

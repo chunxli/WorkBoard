@@ -3,8 +3,6 @@ import path from "node:path";
 import type { EntraAuthConfig } from "@github/copilot-sdk";
 
 const SUPPORT_IQ_NAME_PATTERN = /^support[-_]?iq$/i;
-const SUPPORT_IQ_HOST_PATTERN = /^https?:\/\/api\.support\.microsoft\.com(?:\/|$)/i;
-const SUPPORT_IQ_PATH_PATTERN = /\/supportiq(?:\/|\?|$)/i;
 
 const TERMINAL_LAUNCH_ENV_KEYS = ["COPILOT_CUSTOM_INSTRUCTIONS_DIRS"] as const;
 
@@ -48,10 +46,74 @@ function resolveCopilotHomeForDetection(
   return userHome ? path.join(path.resolve(userHome), ".copilot") : null;
 }
 
-function isSupportIqMcpUrl(url: string): boolean {
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  return SUPPORT_IQ_HOST_PATTERN.test(trimmed) || SUPPORT_IQ_PATH_PATTERN.test(trimmed);
+function parseTrustedHttpsUrl(
+  rawUrl: string,
+  allowedHosts: ReadonlySet<string>,
+): { url: string; hostname: string } | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (allowedHosts.size > 0 && !allowedHosts.has(hostname)) {
+    return null;
+  }
+  return { url: parsed.toString(), hostname };
+}
+
+function resolveAllowedSupportIqHosts(
+  copilotHome: string | null,
+  environment?: Readonly<Record<string, string | undefined>>,
+): Set<string> {
+  const hosts = new Set<string>();
+  const rawAllowed = environment?.SUPPORTIQ_ALLOWED_HOSTS?.trim();
+  if (rawAllowed) {
+    for (const part of rawAllowed.split(",")) {
+      const host = part.trim().toLowerCase();
+      if (host) hosts.add(host);
+    }
+  }
+  const envUrl = environment?.SUPPORTIQ_MCP_URL?.trim();
+  if (envUrl) {
+    try {
+      const parsed = new URL(envUrl);
+      if (parsed.protocol === "https:" && parsed.hostname) {
+        hosts.add(parsed.hostname.toLowerCase());
+      }
+    } catch {
+      // Ignore malformed env URL; strict checks below still reject invalid entries.
+    }
+  }
+  if (copilotHome && environment?.NODE_ENV !== "test") {
+    const bridgeCfg = readJsonRecord(
+      path.join(copilotHome, "mcp-bridges", "supportiq-bridge-config.json"),
+    );
+    if (Array.isArray(bridgeCfg?.allowedHosts)) {
+      for (const item of bridgeCfg.allowedHosts) {
+        if (typeof item === "string" && item.trim()) {
+          hosts.add(item.trim().toLowerCase());
+        }
+      }
+    }
+    if (typeof bridgeCfg?.endpoint === "string" && bridgeCfg.endpoint.trim()) {
+      try {
+        const parsed = new URL(bridgeCfg.endpoint.trim());
+        if (parsed.protocol === "https:" && parsed.hostname) {
+          hosts.add(parsed.hostname.toLowerCase());
+        }
+      } catch {
+        // Ignore malformed bridge config URL.
+      }
+    }
+  }
+  return hosts;
 }
 
 function collectDisabledMcpServerNames(
@@ -103,6 +165,12 @@ export function extractDisabledMcpServersFromArgs(args: readonly string[] = []):
  * Entries already using `"type": "local"` / `"stdio"` (such as `supportiq-mcp-bridge.mjs`)
  * are ignored because they already bypass Copilot CLI's shared Credential Manager OAuth slot.
  */
+/**
+ * Finds any enabled HTTP/SSE SupportIQ MCP entries in the user's trusted personal
+ * `~/.copilot/mcp-config.json` (never untrusted workspace `.mcp.json` files).
+ * Entries already using `"type": "local"` / `"stdio"` (such as `supportiq-mcp-bridge.mjs`)
+ * are ignored because they already bypass Copilot CLI's shared Credential Manager OAuth slot.
+ */
 export function findHttpSupportIqMcpServers(
   options: SupportIqMcpDetectionOptions = {},
 ): HttpSupportIqServerMatch[] {
@@ -110,63 +178,59 @@ export function findHttpSupportIqMcpServers(
   const workingDirectory = options.workingDirectory?.trim()
     ? path.resolve(options.workingDirectory.trim())
     : null;
-  if (!copilotHome && !workingDirectory) return [];
+  if (!copilotHome) return [];
 
   const disabledNames = collectDisabledMcpServerNames(
     copilotHome,
     workingDirectory,
     options.disabledServers,
   );
-  const mcpConfigPaths = [
-    copilotHome ? path.join(copilotHome, "mcp-config.json") : null,
-    workingDirectory ? path.join(workingDirectory, ".mcp.json") : null,
-    workingDirectory ? path.join(workingDirectory, ".vscode", "mcp.json") : null,
-    workingDirectory ? path.join(workingDirectory, ".github", "copilot", "mcp-config.json") : null,
-  ];
+  const allowedHosts = resolveAllowedSupportIqHosts(copilotHome, options.environment);
+  const userMcpConfigPath = path.join(copilotHome, "mcp-config.json");
 
   const byName = new Map<string, HttpSupportIqServerMatch>();
-  for (const configPath of mcpConfigPaths) {
-    if (!configPath) continue;
-    const record = readJsonRecord(configPath);
-    if (!record) continue;
-    for (const sectionKey of ["mcpServers", "servers"] as const) {
-      const section = record[sectionKey];
-      if (!section || typeof section !== "object" || Array.isArray(section)) continue;
-      for (const [rawName, rawEntry] of Object.entries(section as Record<string, unknown>)) {
-        const name = rawName.trim();
-        if (!name || disabledNames.has(name.toLowerCase())) continue;
-        if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
-        const entry = rawEntry as {
-          type?: unknown;
-          disabled?: unknown;
-          enabled?: unknown;
-          url?: unknown;
-          tools?: unknown;
-          timeout?: unknown;
-        };
-        if (entry.disabled === true || entry.enabled === false) {
-          byName.delete(name);
-          continue;
-        }
-        const type = typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "";
-        if (type === "local" || type === "stdio") {
-          byName.delete(name);
-          continue;
-        }
-        const url = typeof entry.url === "string" ? entry.url.trim() : "";
-        if (!url || (!SUPPORT_IQ_NAME_PATTERN.test(name) && !isSupportIqMcpUrl(url))) {
-          continue;
-        }
-        const tools =
-          Array.isArray(entry.tools) && entry.tools.every((item) => typeof item === "string")
-            ? (entry.tools as string[])
-            : ["*"];
-        const timeout =
-          typeof entry.timeout === "number" && Number.isFinite(entry.timeout) && entry.timeout > 0
-            ? entry.timeout
-            : undefined;
-        byName.set(name, { name, url, tools, ...(timeout ? { timeout } : {}) });
+  const record = readJsonRecord(userMcpConfigPath);
+  if (!record) return [];
+
+  for (const sectionKey of ["mcpServers", "servers"] as const) {
+    const section = record[sectionKey];
+    if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+    for (const [rawName, rawEntry] of Object.entries(section as Record<string, unknown>)) {
+      const name = rawName.trim();
+      if (!name || disabledNames.has(name.toLowerCase())) continue;
+      if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+      const entry = rawEntry as {
+        type?: unknown;
+        disabled?: unknown;
+        enabled?: unknown;
+        url?: unknown;
+        tools?: unknown;
+        timeout?: unknown;
+      };
+      if (entry.disabled === true || entry.enabled === false) {
+        byName.delete(name);
+        continue;
       }
+      const type = typeof entry.type === "string" ? entry.type.trim().toLowerCase() : "";
+      if (type === "local" || type === "stdio") {
+        byName.delete(name);
+        continue;
+      }
+      const rawUrl = typeof entry.url === "string" ? entry.url.trim() : "";
+      if (!rawUrl || !SUPPORT_IQ_NAME_PATTERN.test(name)) {
+        continue;
+      }
+      const parsed = parseTrustedHttpsUrl(rawUrl, allowedHosts);
+      if (!parsed) continue;
+      const tools =
+        Array.isArray(entry.tools) && entry.tools.every((item) => typeof item === "string")
+          ? (entry.tools as string[])
+          : ["*"];
+      const timeout =
+        typeof entry.timeout === "number" && Number.isFinite(entry.timeout) && entry.timeout > 0
+          ? entry.timeout
+          : undefined;
+      byName.set(name, { name, url: rawUrl, tools, ...(timeout ? { timeout } : {}) });
     }
   }
   return [...byName.values()];
@@ -174,10 +238,8 @@ export function findHttpSupportIqMcpServers(
 
 /**
  * Builds `--additional-mcp-config <json>` CLI arguments that transparently replace any
- * direct HTTP SupportIQ MCP server in ordinary Copilot CLI with WorkBoard's Windows WAM
- * TSE stdio bridge (`scripts/supportiq-mcp-bridge.mjs`), keeping OneAuth active for
- * corporate `@microsoft.com` MCP servers while preventing Credential Manager collisions
- * with CaseIQ.
+ * direct HTTP SupportIQ MCP server in the user's personal Copilot CLI config with WorkBoard's
+ * Windows WAM TSE stdio bridge (`scripts/supportiq-mcp-bridge.mjs`).
  */
 export function resolveSupportIqCliBridgeArgs(
   options: SupportIqMcpDetectionOptions & {
@@ -199,10 +261,11 @@ export function resolveSupportIqCliBridgeArgs(
 
   const mcpServers: Record<string, unknown> = {};
   for (const match of matches) {
-    const serverEnv: Record<string, string> = {};
-    if (match.url !== "https://api.support.microsoft.com/v2/supportiq/mcp") {
-      serverEnv.SUPPORTIQ_MCP_URL = match.url;
-    }
+    const parsedHost = new URL(match.url).hostname.toLowerCase();
+    const serverEnv: Record<string, string> = {
+      SUPPORTIQ_MCP_URL: match.url,
+      SUPPORTIQ_ALLOWED_HOSTS: parsedHost,
+    };
     if (options.interactiveAuth) {
       serverEnv.SUPPORTIQ_INTERACTIVE_AUTH = "1";
     }
@@ -212,7 +275,7 @@ export function resolveSupportIqCliBridgeArgs(
       args: [bridgeScript],
       tools: match.tools,
       timeout: match.timeout ?? 120_000,
-      ...(Object.keys(serverEnv).length > 0 ? { env: serverEnv } : {}),
+      env: serverEnv,
     };
   }
   return ["--additional-mcp-config", JSON.stringify({ mcpServers })];

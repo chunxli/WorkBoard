@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import * as childProcess from "node:child_process";
 import { lstat, open, readdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -8,8 +8,6 @@ import type {
   CaseIqCredentialManagerCleanup,
   CaseIqCredentialManagerStatus,
 } from "@/lib/caseiq-options";
-
-const executeFile = promisify(execFile);
 
 export const CREDENTIAL_STALE_MAX_AGE_DAYS = 7;
 export const CREDENTIAL_QUOTA_WARNING_BYTES = 300_000;
@@ -577,6 +575,7 @@ async function runWindowsCredentialStore(
   maxAgeDays = CREDENTIAL_STALE_MAX_AGE_DAYS,
   forceWatermarkTrim = false,
 ): Promise<RawCredentialMetrics> {
+  const executeFile = promisify(childProcess.execFile);
   const { stdout } = await executeFile(
     windowsPowerShellExecutable(),
     [

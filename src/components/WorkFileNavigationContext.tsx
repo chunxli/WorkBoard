@@ -4,7 +4,7 @@ import { createContext, useCallback, useState } from "react";
 import { pairedWorkLanes } from "@/lib/work-session-pair";
 
 export const workFileLocations = ["shared", ...pairedWorkLanes] as const;
-export type WorkFileLocation = (typeof workFileLocations)[number];
+export type WorkFileLocation = string;
 
 export function useWorkFileLocations() {
   const [selection, setSelection] = useState<{ location: WorkFileLocation; visited: ReadonlySet<WorkFileLocation> }>(

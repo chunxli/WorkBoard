@@ -39,10 +39,12 @@ export async function ensurePrivateRuntimeDirectory(directory: string): Promise<
   if (!isPrivateRuntimePath(directory)) throw new CaseIqIntegrationError("Runtime storage is outside the private directory.", 500);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   if (process.platform === "win32") {
-    await executeFile("powershell.exe", [
+    const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+    const powerShellExe = path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+    await executeFile(powerShellExe, [
       "-NoProfile", "-NonInteractive", "-File", path.join(process.cwd(), "scripts", "private-runtime-directory.ps1"),
       "-Directory", directory,
-    ], { windowsHide: true, timeout: 15_000 });
+    ], { cwd: system32, windowsHide: true, timeout: 15_000 });
   }
 }
 

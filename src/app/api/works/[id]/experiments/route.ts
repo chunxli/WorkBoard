@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { createAndRunExperiment } from "@/lib/experiment-service";
+import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
 import { getSessionUserId } from "@/lib/session";
 import { createExperimentSchema } from "@/lib/validation";
 import { RunStartInProgressError, withRunStartLock } from "@/lib/run-start-lock";
@@ -17,12 +18,20 @@ export async function POST(
   if (!parsed.success) {
     return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
   }
+  if (parsed.data.skillPaths.length > 0 && !localHostFilesystemAllowedForRequest(req)) {
+    return NextResponse.json({ error: "Local skill paths are only available on loopback" }, { status: 403 });
+  }
 
   try {
     const experiment = await withRunStartLock([`work:${id}`], async () => {
-      const work = await prisma.work.findFirst({ where: { id, userId }, include: { sessionPair: true } });
+      const work = await prisma.work.findFirst({
+        where: { id, userId },
+        include: { sessionPair: true, sessionSlots: { select: { id: true }, take: 1 } },
+      });
       if (!work) throw new ExperimentStartError("Work not found", 404);
-      if (work.sessionPair) throw new ExperimentStartError("Use the existing paired Conversation instead of creating experiment Sessions.");
+      if (work.sessionPair || (work.sessionSlots?.length ?? 0) > 0) {
+        throw new ExperimentStartError("Use the existing multi-session Conversation instead of creating experiment Sessions.");
+      }
       if (work.status === "ARCHIVED") {
         throw new ExperimentStartError("Restore this Work before running an experiment");
       }

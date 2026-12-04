@@ -148,6 +148,17 @@ export function useCaseIqToolPermissions(workId: string, runId: string | null, e
   return { status, error, busy, notice, loading, checking, checkedAt, decide, approveRequested, setAutomatic, refreshManually, configurationHref };
 }
 
+export function isCaseIqToolPermissionsBannerNeeded(
+  permissions: ReturnType<typeof useCaseIqToolPermissions>,
+): boolean {
+  const { status, error, busy, notice } = permissions;
+  if (Boolean(error) || busy !== null || Boolean(notice)) return true;
+  if (!status) return false;
+  return status.servers.some((server) =>
+    server.tools.some((tool) => (!server.autoApprove && !tool.approved) || (tool.managed && !tool.approved)),
+  );
+}
+
 export function CaseIqToolPermissionsPanel({ permissions, expanded = false, onOpenConfiguration }: {
   permissions: ReturnType<typeof useCaseIqToolPermissions>; expanded?: boolean; onOpenConfiguration?: () => void;
 }) {

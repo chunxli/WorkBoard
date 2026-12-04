@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { createTwoFilesPatch } from "diff";
-import { isPrivateRuntimePath } from "@/lib/native-runtime-paths";
+import { isPrivateRuntimePath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
 const TEXT_CAPTURE_LIMIT = 1024 * 1024;
 const IGNORED_DIRECTORY_NAMES = new Set([
@@ -32,6 +32,28 @@ function isIgnoredSnapshotPath(relativePath: string): boolean {
   return relativePath
     .split("/")
     .some((segment) => IGNORED_DIRECTORY_NAMES.has(segment.toLowerCase()));
+}
+
+export function isSensitiveSnapshotPath(relativePath: string): boolean {
+  const base = path.posix.basename(relativePath.replaceAll("\\", "/")).toLowerCase();
+  if (
+    base === ".env" ||
+    (base.startsWith(".env.") &&
+      base !== ".env.example" &&
+      base !== ".env.sample" &&
+      base !== ".env.template")
+  ) {
+    return true;
+  }
+  if (
+    base === "id_rsa" ||
+    base === "id_ed25519" ||
+    base === "id_ecdsa" ||
+    /\.(?:pem|key|pfx|p12|kdbx|jks|keystore|db|db-wal|db-shm|db-journal|sqlite|sqlite3)$/i.test(base)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface DirectorySnapshotEntry {
@@ -105,7 +127,7 @@ export async function captureDirectorySnapshot(
     for (const child of children) {
       if (child.isDirectory() && IGNORED_DIRECTORY_NAMES.has(child.name.toLowerCase())) continue;
       const absolutePath = path.join(directoryPath, child.name);
-      if (isPrivateRuntimePath(absolutePath)) continue;
+      if (isPrivateRuntimePath(absolutePath) || isProtectedHostSecretPath(absolutePath)) continue;
       const relativePath = path.join(relativeDirectory, child.name).replaceAll("\\", "/");
       const info = await lstat(absolutePath).catch(() => null);
       if (!info) continue;
@@ -139,7 +161,7 @@ export async function captureDirectorySnapshot(
           sha256: await hashFile(absolutePath, recordBytes),
           mtimeMs: info.mtimeMs,
         };
-        if (info.size <= TEXT_CAPTURE_LIMIT) {
+        if (info.size <= TEXT_CAPTURE_LIMIT && !isSensitiveSnapshotPath(relativePath)) {
           entry.text = decodeText(await readFile(absolutePath));
         }
         entries[relativePath] = entry;

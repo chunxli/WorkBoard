@@ -75,4 +75,44 @@ describe("precise conversation source-line Pins", () => {
     expect(markup).toContain("Source history changed.");
     expect(markup).toContain("Line 7");
   });
+
+  it("rewrites local file://, session-state files, and relative links to new-tab Work file previews while blocking unsafe URLs", () => {
+    const sessionId = "9b3ec276-fed7-463a-8024-2986f6af99f7";
+    const text = [
+      `[HTML 报告](file:///C:/Cases/demo/report.html#q7)`,
+      `[IcM 草稿](file:///C:/private/session-state/${sessionId}/files/draft.html)`,
+      `[相对文件](./notes/summary.html)`,
+      `[外部文档](https://learn.microsoft.com/azure)`,
+      `[恶意链接](javascript:alert(1))`,
+    ].join("\n\n");
+    const markup = renderToStaticMarkup(
+      <ConversationMarkdown event={event(text)} workId="work-demo" sessionId={sessionId} lane="CASEIQ" />,
+    );
+    expect(markup).toContain(
+      'href="/api/works/work-demo/files?target=C%3A%2FCases%2Fdemo%2Freport.html&amp;open=1#q7" target="_blank" rel="noopener noreferrer"',
+    );
+    expect(markup).toContain(
+      `href="/api/works/work-demo/files?sessionId=${sessionId}&amp;sessionFile=draft.html&amp;open=1" target="_blank" rel="noopener noreferrer"`,
+    );
+    expect(markup).toContain(
+      `href="/api/works/work-demo/files?path=notes%2Fsummary.html&amp;open=1&amp;lane=CASEIQ&amp;sessionId=${sessionId}" target="_blank" rel="noopener noreferrer"`,
+    );
+    expect(markup).toContain(
+      'href="https://learn.microsoft.com/azure" target="_blank" rel="noopener noreferrer"',
+    );
+    expect(markup).not.toContain("javascript:");
+    expect(markup).toContain("<span>恶意链接</span>");
+  });
+
+  it("omits external tracking images on render instead of issuing automatic network requests", () => {
+    const markup = renderToStaticMarkup(
+      <ConversationMarkdown
+        event={event("![tracker](https://evil.example/pixel.png?leak=1)\n\n![chart](./chart.png)")}
+        workId="work-demo"
+      />,
+    );
+    expect(markup).not.toContain("https://evil.example/pixel.png");
+    expect(markup).toContain("[External image omitted: tracker]");
+    expect(markup).toContain('src="/api/works/work-demo/files?path=chart.png&amp;open=1"');
+  });
 });

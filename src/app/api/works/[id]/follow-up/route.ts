@@ -37,10 +37,16 @@ export async function POST(
   const { id } = await params;
   const candidate = await prisma.work.findFirst({
     where: { id, userId },
-    select: { id: true, sessionPair: { select: { workId: true } } },
+    select: {
+      id: true,
+      sessionPair: { select: { workId: true } },
+      sessionSlots: { select: { id: true }, take: 1 },
+    },
   });
   if (!candidate) return NextResponse.json({ error: "Work not found" }, { status: 404 });
-  if (candidate.sessionPair) return NextResponse.json({ error: "Select a target in the paired Conversation." }, { status: 409 });
+  if (candidate.sessionPair || (candidate.sessionSlots?.length ?? 0) > 0) {
+    return NextResponse.json({ error: "Select a target in the paired Conversation." }, { status: 409 });
+  }
 
   try {
     if (parsed.data.expectedParentRunId) {
@@ -55,9 +61,14 @@ export async function POST(
       }
     }
     const result = await withRunStartLock([`work:${candidate.id}`], async () => {
-      const work = await prisma.work.findFirst({ where: { id, userId }, include: { sessionPair: true } });
+      const work = await prisma.work.findFirst({
+        where: { id, userId },
+        include: { sessionPair: true, sessionSlots: { select: { id: true }, take: 1 } },
+      });
       if (!work) throw new FollowUpConflictError("Work not found", 404);
-      if (work.sessionPair) throw new FollowUpConflictError("Select a target in the paired Conversation.");
+      if (work.sessionPair || (work.sessionSlots?.length ?? 0) > 0) {
+        throw new FollowUpConflictError("Select a target in the paired Conversation.");
+      }
       if (work.status === "ARCHIVED") {
         throw new FollowUpConflictError("Restore this Work before following up");
       }

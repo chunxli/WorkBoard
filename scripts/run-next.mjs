@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 import { nextHostnameArgs, resolveRuntimeAuthMode } from "./auth-mode.mjs";
+import { ensurePrivateDirectory, ensurePrivateFilePermissions } from "./autostart.mjs";
 import { protectRuntimeTraces } from "./protect-runtime-traces.mjs";
 
 const action = process.argv[2]?.toLowerCase();
@@ -15,6 +16,10 @@ if (action !== "dev" && action !== "start") {
 
 const root = path.resolve(import.meta.dirname, "..");
 const nextBin = path.join(root, "node_modules", "next", "dist", "bin", "next");
+ensurePrivateDirectory(path.join(root, "data"));
+for (const secretFile of [".env", "dev.db", "dev.db-wal", "dev.db-shm"]) {
+  ensurePrivateFilePermissions(path.join(root, secretFile));
+}
 if (action === "start") await protectRuntimeTraces(root);
 const mode = resolveRuntimeAuthMode();
 if (mode === "local") {

@@ -1,8 +1,8 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ spawn }));
@@ -16,9 +16,21 @@ describe("local VS Code opener", () => {
     spawn.mockReset();
   });
 
-  it.skipIf(process.platform !== "win32")("opens a directory through the VS Code CLI", async () => {
-    const directory = await mkdtemp(path.join(os.tmpdir(), "workboard-vscode-"));
-    cleanupPaths.push(directory);
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await Promise.all(cleanupPaths.splice(0).map((entry) => rm(entry, { recursive: true, force: true })));
+  });
+
+  it.skipIf(process.platform !== "win32")("spawns Code.exe directly without cmd.exe or batch metacharacter expansion", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "workboard-vscode-"));
+    cleanupPaths.push(root);
+    const fakeCodeExe = path.join(root, "Code.exe");
+    await writeFile(fakeCodeExe, "");
+    vi.stubEnv("WORKBOARD_VSCODE_EXECUTABLE", fakeCodeExe);
+
+    const directoryWithMetachars = path.join(root, "proj & calc (1) %PATH%");
+    await mkdir(directoryWithMetachars);
+
     const child = new EventEmitter() as EventEmitter & { unref: ReturnType<typeof vi.fn> };
     child.unref = vi.fn();
     spawn.mockImplementation(() => {
@@ -26,15 +38,14 @@ describe("local VS Code opener", () => {
       return child;
     });
 
-    await openDirectoryInVSCode(directory);
+    await openDirectoryInVSCode(directoryWithMetachars);
 
     expect(spawn).toHaveBeenCalledWith(
-      "cmd.exe",
-      ["/d", "/s", "/c", "code.cmd", path.resolve(directory)],
-      { detached: true, stdio: "ignore", windowsHide: false }
+      path.resolve(fakeCodeExe),
+      [path.resolve(directoryWithMetachars)],
+      { detached: true, stdio: "ignore", shell: false, windowsHide: false }
     );
+    expect(spawn.mock.calls[0]?.[0]).not.toBe("cmd.exe");
     expect(child.unref).toHaveBeenCalledOnce();
-    await rm(directory, { recursive: true, force: true });
-    cleanupPaths.splice(cleanupPaths.indexOf(directory), 1);
   });
 });

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { assertSafeRunFilePath } from "@/lib/run-artifacts";
 import { ownedRunWhere } from "@/lib/run-access";
 import { getSessionUserId } from "@/lib/session";
 import { assertPairedRunArtifactLocation } from "@/lib/work-pair-directories";
@@ -28,18 +29,26 @@ export async function GET(
 
   const run = await prisma.run.findFirst({
     where: ownedRunWhere(userId, id),
-    select: { id: true, outputDir: true, engine: true, providerId: true, executionPath: true, copilotSessionId: true,
-      work: { select: { directoryPath: true, sessionPair: true } } },
+    select: {
+      id: true, outputDir: true, engine: true, providerId: true, executionPath: true, copilotSessionId: true,
+      work: { select: { directoryPath: true, sessionPair: true, sessionSlots: { orderBy: { position: "asc" } } } },
+    },
   });
   if (!run?.outputDir) return NextResponse.json({ error: "Artifact not found" }, { status: 404 });
 
   try {
     await assertPairedRunArtifactLocation(run.work, run);
-    const content = await readFile(path.join(run.outputDir, name));
+    const safeFile = await assertSafeRunFilePath(path.join(run.outputDir, name), {
+      workDirectory: run.work?.directoryPath,
+      executionPath: run.executionPath,
+      isWorkRun: Boolean(run.work),
+    });
+    const content = await readFile(safeFile);
     return new Response(content, {
       headers: {
         "Content-Type": ARTIFACTS[name as keyof typeof ARTIFACTS],
         "Content-Disposition": `attachment; filename="${name}"`,
+        "X-Content-Type-Options": "nosniff",
         "Cache-Control": "private, no-store",
       },
     });

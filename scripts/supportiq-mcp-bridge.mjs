@@ -1,14 +1,127 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const DEFAULT_SUPPORTIQ_URL = "https://api.support.microsoft.com/v2/supportiq/mcp";
-export const DEFAULT_TSE_TENANT_ID = "b4c546a4-7dac-46a6-a7dd-ed822a11efd3";
-export const DEFAULT_SUPPORTIQ_SCOPE = "6c25ecb7-9e1e-489a-9747-39f3573ee4e8/.default";
-export const DEFAULT_WAM_CLIENT_ID = "aebc6443-996d-45c2-90f0-388ff96faa56";
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+
+export function resolveSupportIqBridgeConfig({
+  env = process.env,
+  fsImpl = fs,
+  homedir = os.homedir(),
+} = {}) {
+  let fileConfig = {};
+  const explicitFile = env.SUPPORTIQ_BRIDGE_CONFIG_PATH?.trim();
+  const defaultFile =
+    env.NODE_ENV === "test"
+      ? null
+      : homedir
+        ? path.join(homedir, ".copilot", "mcp-bridges", "supportiq-bridge-config.json")
+        : null;
+  const candidatePath = explicitFile || defaultFile;
+  if (candidatePath && fsImpl.existsSync(candidatePath)) {
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(candidatePath, "utf8").replace(/^\uFEFF/, ""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        fileConfig = parsed;
+      }
+    } catch {
+      // Ignore unreadable optional host config and fall back to explicit environment values.
+    }
+  }
+
+  const endpoint =
+    env.SUPPORTIQ_MCP_URL?.trim() ||
+    (typeof fileConfig.endpoint === "string" ? fileConfig.endpoint.trim() : "");
+  const tenantId =
+    env.SUPPORTIQ_TENANT_ID?.trim() ||
+    (typeof fileConfig.tenantId === "string" ? fileConfig.tenantId.trim() : "");
+  const scope =
+    env.SUPPORTIQ_SCOPE?.trim() ||
+    (typeof fileConfig.scope === "string" ? fileConfig.scope.trim() : "");
+  const clientId =
+    env.SUPPORTIQ_CLIENT_ID?.trim() ||
+    (typeof fileConfig.clientId === "string" ? fileConfig.clientId.trim() : "");
+  const accountDomain = (
+    env.SUPPORTIQ_ACCOUNT_DOMAIN?.trim() ||
+    (typeof fileConfig.accountDomain === "string" ? fileConfig.accountDomain.trim() : "")
+  ).replace(/^@+/, "");
+
+  const allowedHostSet = new Set();
+  const rawAllowedHosts = env.SUPPORTIQ_ALLOWED_HOSTS?.trim();
+  if (rawAllowedHosts) {
+    for (const host of rawAllowedHosts.split(",")) {
+      const normalized = host.trim().toLowerCase();
+      if (normalized) allowedHostSet.add(normalized);
+    }
+  }
+  if (Array.isArray(fileConfig.allowedHosts)) {
+    for (const host of fileConfig.allowedHosts) {
+      if (typeof host === "string" && host.trim()) {
+        allowedHostSet.add(host.trim().toLowerCase());
+      }
+    }
+  }
+  if (allowedHostSet.size === 0 && typeof fileConfig.endpoint === "string" && fileConfig.endpoint.trim()) {
+    try {
+      const parsedFileUrl = new URL(fileConfig.endpoint.trim());
+      if (parsedFileUrl.protocol === "https:" && parsedFileUrl.hostname) {
+        allowedHostSet.add(parsedFileUrl.hostname.toLowerCase());
+      }
+    } catch {
+      // Invalid endpoint in file config will fail validation when invoked.
+    }
+  }
+
+  return {
+    endpoint,
+    tenantId,
+    scope,
+    clientId,
+    accountDomain,
+    allowedHosts: [...allowedHostSet],
+  };
+}
+
+/**
+ * @param {string} rawEndpoint
+ * @param {{ allowedHosts?: string[] | null, requireAllowlist?: boolean }} [options]
+ */
+export function validateSupportIqEndpoint(
+  rawEndpoint,
+  { allowedHosts = null, requireAllowlist = false } = {},
+) {
+  if (typeof rawEndpoint !== "string" || !rawEndpoint.trim()) {
+    throw new Error("SupportIQ MCP endpoint URL is not configured.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawEndpoint.trim());
+  } catch {
+    throw new Error("SupportIQ MCP endpoint must be a valid HTTPS URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("SupportIQ MCP endpoint must use HTTPS.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("SupportIQ MCP endpoint must not embed credentials.");
+  }
+  const normalizedHost = parsed.hostname.toLowerCase();
+  const normalizedAllowlist = Array.isArray(allowedHosts)
+    ? allowedHosts.map((item) => String(item).trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (requireAllowlist && normalizedAllowlist.length === 0) {
+    throw new Error("SupportIQ allowed host allowlist is empty; refusing to transmit WAM token.");
+  }
+  if (normalizedAllowlist.length > 0 && !normalizedAllowlist.includes(normalizedHost)) {
+    throw new Error(
+      `Refusing to send SupportIQ WAM token to untrusted host "${normalizedHost}".`,
+    );
+  }
+  return parsed.toString();
+}
 
 function compareSemverDesc(left, right) {
   const leftParts = left.split(".").map((part) => Number.parseInt(part, 10));
@@ -89,19 +202,23 @@ export function findMsalNodeRuntimePath({
 export function selectTseWamAccount(
   accounts,
   {
-    tenantId = DEFAULT_TSE_TENANT_ID,
+    tenantId = resolveSupportIqBridgeConfig().tenantId,
+    accountDomain = resolveSupportIqBridgeConfig().accountDomain,
     preferredUsername = process.env.SUPPORTIQ_TSE_USERNAME?.trim() || "",
   } = {},
 ) {
   if (!Array.isArray(accounts) || accounts.length === 0) return null;
-  const normalizedTenant = tenantId.trim().toLowerCase();
+  const normalizedTenant = (tenantId || "").trim().toLowerCase();
+  const normalizedDomain = (accountDomain || "").trim().toLowerCase().replace(/^@+/, "");
   const normalizedPreferred = preferredUsername.trim().toLowerCase();
 
-  const tenantMatches = accounts.filter(
-    (account) =>
-      typeof account?.realm === "string" &&
-      account.realm.trim().toLowerCase() === normalizedTenant,
-  );
+  const tenantMatches = normalizedTenant
+    ? accounts.filter(
+        (account) =>
+          typeof account?.realm === "string" &&
+          account.realm.trim().toLowerCase() === normalizedTenant,
+      )
+    : [];
   if (normalizedPreferred) {
     const exact = tenantMatches.find(
       (account) =>
@@ -112,11 +229,13 @@ export function selectTseWamAccount(
   }
   if (tenantMatches.length > 0) return tenantMatches[0];
 
-  const domainMatches = accounts.filter(
-    (account) =>
-      typeof account?.username === "string" &&
-      /@techsupport\.microsoft\.com$/i.test(account.username.trim()),
-  );
+  const domainMatches = normalizedDomain
+    ? accounts.filter((account) => {
+        if (typeof account?.username !== "string") return false;
+        const uname = account.username.trim().toLowerCase();
+        return uname.endsWith(`@${normalizedDomain}`);
+      })
+    : [];
   if (normalizedPreferred) {
     const exact = domainMatches.find(
       (account) => account.username.trim().toLowerCase() === normalizedPreferred,
@@ -126,14 +245,14 @@ export function selectTseWamAccount(
   return domainMatches[0] ?? null;
 }
 
-function isVerifiedTseResult(tokenResult, tenantId) {
-  const normalizedTenant = tenantId.trim().toLowerCase();
+function isVerifiedTseResult(tokenResult, tenantId, accountDomain) {
+  const normalizedTenant = (tenantId || "").trim().toLowerCase();
   if (tokenResult?.account) {
-    return selectTseWamAccount([tokenResult.account], { tenantId }) !== null;
+    return selectTseWamAccount([tokenResult.account], { tenantId, accountDomain }) !== null;
   }
   const rawToken = typeof tokenResult?.accessToken === "string" ? tokenResult.accessToken : "";
   const parts = rawToken.split(".");
-  if (parts.length >= 2) {
+  if (parts.length >= 2 && normalizedTenant) {
     try {
       const padded = parts[1].replace(/-/g, "+").replace(/_/g, "/");
       const claims = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
@@ -144,7 +263,7 @@ function isVerifiedTseResult(tokenResult, tenantId) {
       // Non-JWT opaque tokens are accepted when issued against the TSE tenant authority.
     }
   }
-  return true;
+  return Boolean(normalizedTenant || accountDomain);
 }
 
 /**
@@ -153,6 +272,7 @@ function isVerifiedTseResult(tokenResult, tenantId) {
  *   clientId?: string;
  *   tenantId?: string;
  *   scope?: string;
+ *   accountDomain?: string;
  *   preferredUsername?: string;
  *   interactive?: boolean;
  *   now?: () => number;
@@ -160,9 +280,10 @@ function isVerifiedTseResult(tokenResult, tenantId) {
  */
 export function createWamTseTokenProvider({
   msalRuntime = null,
-  clientId = process.env.SUPPORTIQ_CLIENT_ID?.trim() || DEFAULT_WAM_CLIENT_ID,
-  tenantId = process.env.SUPPORTIQ_TENANT_ID?.trim() || DEFAULT_TSE_TENANT_ID,
-  scope = process.env.SUPPORTIQ_SCOPE?.trim() || DEFAULT_SUPPORTIQ_SCOPE,
+  clientId = resolveSupportIqBridgeConfig().clientId,
+  tenantId = resolveSupportIqBridgeConfig().tenantId,
+  scope = resolveSupportIqBridgeConfig().scope,
+  accountDomain = resolveSupportIqBridgeConfig().accountDomain,
   preferredUsername = process.env.SUPPORTIQ_TSE_USERNAME?.trim() || "",
   interactive = process.env.SUPPORTIQ_INTERACTIVE_AUTH === "1",
   now = () => Date.now(),
@@ -171,6 +292,11 @@ export function createWamTseTokenProvider({
   let pending = null;
 
   function buildAuthParameters() {
+    if (!clientId || !tenantId || !scope) {
+      throw new Error(
+        "SupportIQ WAM configuration (SUPPORTIQ_CLIENT_ID, SUPPORTIQ_TENANT_ID, SUPPORTIQ_SCOPE) is missing.",
+      );
+    }
     const authority = `https://login.microsoftonline.com/${tenantId}`;
     const redirectUri = `ms-appx-web://Microsoft.AAD.BrokerPlugin/${clientId}`;
     const params = new msalRuntime.AuthParameters();
@@ -186,9 +312,9 @@ export function createWamTseTokenProvider({
     if (typeof accessToken !== "string" || !accessToken.trim()) {
       throw new Error("Windows WAM returned an empty SupportIQ access token.");
     }
-    if (!isVerifiedTseResult(tokenResult, tenantId)) {
+    if (!isVerifiedTseResult(tokenResult, tenantId, accountDomain)) {
       throw new Error(
-        `The selected account does not belong to the SupportIQ TSE tenant (${tenantId}). Sign in with your @techsupport.microsoft.com TSE account.`,
+        `The selected account does not belong to the configured SupportIQ TSE tenant (${tenantId || "unconfigured"}). Sign in with your dedicated TSE account.`,
       );
     }
     const expiresOnSeconds = Number(tokenResult.expiresOn);
@@ -282,6 +408,7 @@ export function createWamTseTokenProvider({
           const params = buildAuthParameters();
           const tseAccount = selectTseWamAccount(discoverResult.accounts ?? [], {
             tenantId,
+            accountDomain,
             preferredUsername,
           });
           if (!tseAccount) {
@@ -291,7 +418,7 @@ export function createWamTseTokenProvider({
             }
             reject(
               new Error(
-                `No TSE account (@techsupport.microsoft.com / tenant ${tenantId}) is signed into Windows Account Manager. Click Resume in Terminal ([>_]) or Sign in to SupportIQ to complete TSE sign-in.`,
+                "No SupportIQ TSE account is signed into Windows Account Manager. Click Resume in Terminal ([>_]) or Sign in to SupportIQ to complete TSE sign-in.",
               ),
             );
             return;
@@ -358,12 +485,18 @@ export function extractSseEvents(buffer) {
 }
 
 export function createSupportIqBridgeSession({
-  endpoint = process.env.SUPPORTIQ_MCP_URL?.trim() || DEFAULT_SUPPORTIQ_URL,
+  endpoint = resolveSupportIqBridgeConfig().endpoint,
+  allowedHosts = resolveSupportIqBridgeConfig().allowedHosts,
+  requireAllowlist = false,
   tokenProvider,
   fetchImpl = fetch,
   writeMessage,
   onDebug = () => {},
 }) {
+  const verifiedEndpoint = validateSupportIqEndpoint(endpoint, {
+    allowedHosts,
+    requireAllowlist,
+  });
   let mcpSessionId = null;
   let savedInitializeMessage = null;
   let reinitializing = null;
@@ -378,7 +511,7 @@ export function createSupportIqBridgeSession({
     if (mcpSessionId && message?.method !== "initialize") {
       headers["Mcp-Session-Id"] = mcpSessionId;
     }
-    return fetchImpl(endpoint, {
+    return fetchImpl(verifiedEndpoint, {
       method: "POST",
       headers,
       body: JSON.stringify(message),
@@ -514,7 +647,7 @@ export function createSupportIqBridgeSession({
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 1000);
       try {
-        await fetchImpl(endpoint, {
+        await fetchImpl(verifiedEndpoint, {
           method: "DELETE",
           headers: {
             Authorization: `Bearer ${token}`,
@@ -613,8 +746,16 @@ async function runCliBridge() {
   const require = createRequire(import.meta.url);
   const runtimePath = findMsalNodeRuntimePath();
   const msalRuntime = runtimePath ? require(runtimePath) : null;
+  const config = resolveSupportIqBridgeConfig();
   if (process.argv.includes("--login")) {
-    const loginProvider = createWamTseTokenProvider({ msalRuntime, interactive: true });
+    const loginProvider = createWamTseTokenProvider({
+      msalRuntime,
+      clientId: config.clientId,
+      tenantId: config.tenantId,
+      scope: config.scope,
+      accountDomain: config.accountDomain,
+      interactive: true,
+    });
     await loginProvider.getToken({ forceRefresh: true });
     process.stdout.write("SupportIQ TSE authentication verified in Windows Account Manager.\n");
     return;
@@ -624,7 +765,13 @@ async function runCliBridge() {
       ? (line) => process.stderr.write(`[supportiq-mcp-bridge] ${line}\n`)
       : () => {};
 
-  const tokenProvider = createWamTseTokenProvider({ msalRuntime });
+  const tokenProvider = createWamTseTokenProvider({
+    msalRuntime,
+    clientId: config.clientId,
+    tenantId: config.tenantId,
+    scope: config.scope,
+    accountDomain: config.accountDomain,
+  });
   let bridgeSession;
   let shuttingDown = false;
   const shutdown = async () => {
@@ -651,6 +798,9 @@ async function runCliBridge() {
   );
 
   bridgeSession = createSupportIqBridgeSession({
+    endpoint: config.endpoint,
+    allowedHosts: config.allowedHosts,
+    requireAllowlist: true,
     tokenProvider,
     writeMessage,
     onDebug: debug,

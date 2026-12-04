@@ -85,7 +85,7 @@ configuration, excluding tool lists, descriptions and timeouts. It reconnects
 the Session's `mcp-oauth-config` link (along with `entra-broker-accounts` and
 `entra-broker-cache` when not already plain local directories) after the
 original launcher has assembled the home. On Windows hosts where a
-`@techsupport.microsoft.com` TSE account is signed into Windows Account Manager,
+dedicated TSE account is signed into Windows Account Manager,
 non-authentication task runs also stage a per-attempt MCP config override via
 [supportiq-mcp-bridge.mjs](../scripts/supportiq-mcp-bridge.mjs) so SupportIQ
 acquires TSE tokens directly from Windows WAM without colliding on shared

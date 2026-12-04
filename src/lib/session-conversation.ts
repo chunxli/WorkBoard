@@ -112,6 +112,9 @@ function contentText(value: unknown): string {
   return "";
 }
 
+import { redactSensitiveToolOutput, serializeRedactedSessionEvent } from "@/lib/secret-redaction";
+export { redactSensitiveToolOutput } from "@/lib/secret-redaction";
+
 export function normalizeConversationEvent(value: unknown, generation: string, offset: number): ConversationEvent | null {
   const event = record(upgradeLegacyPermissionEvent(value).event);
   const data = record(event.data);
@@ -131,23 +134,25 @@ export function normalizeConversationEvent(value: unknown, generation: string, o
         const attachment = record(value);
         return attachment.type === "file" && typeof attachment.path === "string" ? [attachment.path] : [];
       }).slice(0, 10) : [];
+    const rawContent = contentText(data.content);
     return { ...base, role: type === "user.message" ? "user" : "assistant", title: type === "user.message" ? "You" : agentId ? "Subagent" : "Copilot",
-      text: contentText(data.content), ...(paths.length ? { attachmentPaths: paths } : {}) };
+      text: type === "assistant.message" ? redactSensitiveToolOutput(rawContent) : rawContent, ...(paths.length ? { attachmentPaths: paths } : {}) };
   }
   if (type === "tool.execution_start") {
     return { ...base, role: "tool", title: typeof data.toolName === "string" ? data.toolName : "Tool call", status: "running",
-      text: data.arguments === undefined ? "" : JSON.stringify(data.arguments, (key, item) => /^(env|environment|password|secret|token|apiKey|authorization)$/i.test(key) ? "[redacted]" : item, 2) };
+      text: data.arguments === undefined ? "" : serializeRedactedSessionEvent(data.arguments, 2) };
   }
   if (type === "tool.execution_complete") {
     const failed = toolExecutionFailed(data);
+    const rawText = contentText(data.result) || contentText(data.error) || (data.result === undefined ? "" : JSON.stringify(data.result, null, 2));
     return { ...base, role: "tool", title: typeof data.toolName === "string" ? data.toolName : "Tool result", status: failed ? "failed" : "success",
-      text: contentText(data.result) || contentText(data.error) || (data.result === undefined ? "" : JSON.stringify(data.result, null, 2)) };
+      text: redactSensitiveToolOutput(rawText) };
   }
   if (type.startsWith("subagent.")) {
     return { ...base, title: typeof data.agentDisplayName === "string" ? data.agentDisplayName : typeof data.agentName === "string" ? data.agentName : "Subagent",
-      status: type.endsWith("failed") ? "failed" : type.endsWith("started") ? "running" : "success", text: contentText(data.error) };
+      status: type.endsWith("failed") ? "failed" : type.endsWith("started") ? "running" : "success", text: redactSensitiveToolOutput(contentText(data.error)) };
   }
-  if (type === "session.error" || type === "abort") return { ...base, title: type === "abort" ? "Session interrupted" : "Session error", status: "failed", text: contentText(data.message) || contentText(data.error) };
+  if (type === "session.error" || type === "abort") return { ...base, title: type === "abort" ? "Session interrupted" : "Session error", status: "failed", text: redactSensitiveToolOutput(contentText(data.message) || contentText(data.error)) };
   const titles: Record<string, string> = { "session.start": "Session started", "session.shutdown": "Session stopped", "session.idle": "Waiting for input", "session.task_complete": "Task completed" };
   return { ...base, title: titles[type] ?? type };
 }

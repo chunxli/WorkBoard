@@ -23,8 +23,10 @@ import { isTerminalRunTrigger } from "@/lib/terminal-run";
 import { finalizeAutomationRun } from "@/lib/task-executor";
 import { cancelPendingCaseIqWorkRun, finalizeCancelledWorkRun } from "@/lib/work-executor";
 import { matchesPairedWorkspace, verifyPairedRunDirectory, WorkPairError, type PairWorkspaceWork } from "@/lib/work-pair-directories";
+import { findWorkSessionSlotBySessionId, resolveWorkSessionSlots } from "@/lib/work-session-pair";
 import { withRunStartLock } from "@/lib/run-start-lock";
 import { spawnDetached } from "@/lib/terminal-resume";
+import { escapeWindowsTerminalArg } from "@/lib/native-runtime-paths";
 import {
   caseIqAuthenticationActivity, caseIqAuthenticationDirectory, readCaseIqAuthentication,
   readCaseIqNativeConnection, writeCaseIqAuthentication, type StoredCaseIqAuthentication,
@@ -104,7 +106,12 @@ async function automaticSignInRequirement(userId: string, workId: string, sessio
 
 export async function resolveCaseIqSessionOwner(userId: string, workId: string, runId: string) {
   const work = await prisma.work.findFirst({
-    where: { id: workId, userId }, select: { id: true, hostname: true, status: true, directoryPath: true, sessionPair: true },
+    where: { id: workId, userId },
+    select: {
+      id: true, hostname: true, status: true, directoryPath: true,
+      sessionPair: true,
+      sessionSlots: { orderBy: { position: "asc" } },
+    },
   });
   if (!work) throw new CaseIqIntegrationError("Work not found.", 404);
   const run = await prisma.run.findFirst({
@@ -122,7 +129,7 @@ export async function resolveCaseIqSessionOwner(userId: string, workId: string, 
   }
   let workingDirectory;
   try {
-    workingDirectory = work.sessionPair ? await verifyPairedRunDirectory(work, run)
+    workingDirectory = resolveWorkSessionSlots(work) ? await verifyPairedRunDirectory(work, run)
       : await realpath(/* turbopackIgnore: true */ work.directoryPath);
   } catch (error) {
     if (error instanceof WorkPairError) throw new CaseIqIntegrationError(error.message);
@@ -164,7 +171,8 @@ async function inspectBlockingCaseIqRuns(
   canStopRunsToSignIn: boolean;
   blockingRunCount: number;
 }> {
-  const pairedCaseIq = work?.sessionPair?.caseIqSessionId === sessionId;
+  const activeCaseIqSlot = findWorkSessionSlotBySessionId(work, sessionId);
+  const pairedCaseIq = activeCaseIqSlot?.engine === "CASEIQ";
   const busyMessage = pairedCaseIq
     ? "Wait for CaseIQ's Runs and queued messages to finish before signing in."
     : "Wait for this Work's Runs and queued messages to finish before signing in.";
@@ -190,17 +198,17 @@ async function inspectBlockingCaseIqRuns(
       executionPath: true, hostname: true, taskId: true, experimentVariantId: true, trigger: true,
     },
   });
-  const blockingRuns = pairedCaseIq && work?.sessionPair
+  const blockingRuns = pairedCaseIq && work
     ? active.filter((candidate) => {
-        const workspace = { directoryPath: work.directoryPath, sessionPair: work.sessionPair! };
+        const siblingSlot = findWorkSessionSlotBySessionId(work, candidate.copilotSessionId);
         return (
           candidate.workId !== workId ||
-          candidate.copilotSessionId !== workspace.sessionPair.cliSessionId ||
+          siblingSlot?.engine !== "CLI" ||
           candidate.hostname !== hostname() ||
           Boolean(candidate.taskId) ||
           Boolean(candidate.experimentVariantId) ||
           !["WORK", "FOLLOW_UP", "TERMINAL_RESUME"].includes(candidate.trigger) ||
-          !matchesPairedWorkspace(workspace, candidate)
+          !matchesPairedWorkspace(work, candidate)
         );
       })
     : active;
@@ -530,9 +538,10 @@ export async function startCaseIqAuthentication(
     await writeCaseIqAuthentication(operation);
     try {
       await spawnDetached("wt.exe", [
-        "--window", "new", "new-tab", "--startingDirectory", workingDirectory,
-        "--title", `SupportIQ sign-in ${work.id.slice(0, 8)}`,
-        spec.powerShellExecutable, "-NoLogo", "-NoProfile", "-File", spec.script, ...spec.arguments,
+        "--window", "new", "new-tab", "--startingDirectory", escapeWindowsTerminalArg(workingDirectory),
+        "--title", escapeWindowsTerminalArg(`SupportIQ sign-in ${work.id.slice(0, 8)}`),
+        escapeWindowsTerminalArg(spec.powerShellExecutable), "-NoLogo", "-NoProfile", "-File",
+        escapeWindowsTerminalArg(spec.script), ...spec.arguments.map(escapeWindowsTerminalArg),
       ], workingDirectory, { ...buildCaseIqEnvironment(), ...spec.environment });
     } catch (error) {
       await writeCaseIqAuthentication({ ...operation, launchRejected: true,

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import path from "node:path";
 import {
   approveAll,
   type CopilotSession,
@@ -7,6 +8,7 @@ import {
   type PermissionHandler,
   type SessionConfig,
 } from "@github/copilot-sdk";
+import { isProtectedHostSecretPath, pathIsWithin, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 import {
   RuntimeControlError,
   safeRuntimeUrl,
@@ -107,6 +109,7 @@ export class ManagedRuntime {
     readonly sessionId: string,
     private readonly automaticApproval: boolean,
     private readonly nativeMcpSignIn = false,
+    private readonly policy: { workspaceRoot?: string; enforceWorkspaceBoundary?: boolean } = {},
   ) {}
 
   bind(session: RuntimeSession) {
@@ -119,8 +122,152 @@ export class ManagedRuntime {
     this.pending.set(request.id, { request, reply, cancel });
   }
 
+  private resolveAgainstBase(rawPath: string, baseDir?: string): string {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return trimmed;
+    const stripped = stripWin32DevicePrefix(trimmed);
+    if (path.isAbsolute(stripped) || trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+      return trimmed;
+    }
+    const anchor = baseDir ?? this.policy.workspaceRoot ?? process.cwd();
+    return path.resolve(anchor, trimmed);
+  }
+
+  private collectCandidatePaths(
+    request: Parameters<PermissionHandler>[0],
+  ): string[] {
+    const candidates: string[] = [];
+    if (request.kind === "read") {
+      if (typeof request.path === "string") {
+        candidates.push(this.resolveAgainstBase(request.path));
+      }
+      if ("resolvedPath" in request && typeof request.resolvedPath === "string") {
+        candidates.push(this.resolveAgainstBase(request.resolvedPath));
+      }
+    } else if (request.kind === "write") {
+      if (typeof request.fileName === "string") {
+        candidates.push(this.resolveAgainstBase(request.fileName));
+      }
+      if ("resolvedPath" in request && typeof request.resolvedPath === "string") {
+        candidates.push(this.resolveAgainstBase(request.resolvedPath));
+      }
+      if ("fileEdits" in request && Array.isArray(request.fileEdits)) {
+        for (const edit of request.fileEdits as Array<{ before?: { path?: unknown }; after?: { path?: unknown } }>) {
+          if (typeof edit?.before?.path === "string") {
+            candidates.push(this.resolveAgainstBase(edit.before.path));
+          }
+          if (typeof edit?.after?.path === "string") {
+            candidates.push(this.resolveAgainstBase(edit.after.path));
+          }
+        }
+      }
+    } else if (request.kind === "shell") {
+      const shellBase =
+        "resolvedWorkingDirectory" in request && typeof request.resolvedWorkingDirectory === "string"
+          ? request.resolvedWorkingDirectory
+          : this.policy.workspaceRoot;
+      if ("possiblePaths" in request && Array.isArray(request.possiblePaths)) {
+        for (const entry of request.possiblePaths) {
+          if (typeof entry === "string") {
+            candidates.push(this.resolveAgainstBase(entry, shellBase));
+          }
+        }
+      }
+      if (
+        "resolvedPaths" in request &&
+        request.resolvedPaths &&
+        typeof request.resolvedPaths === "object"
+      ) {
+        for (const entry of Object.values(request.resolvedPaths as Record<string, unknown>)) {
+          if (typeof entry === "string") {
+            candidates.push(this.resolveAgainstBase(entry, shellBase));
+          }
+        }
+      }
+    }
+    return candidates.filter(Boolean);
+  }
+
+  private shellCommandMentionsProtectedSecret(commandText: string): boolean {
+    if (!commandText) return false;
+    if (
+      /(?:^|[\s"'\\/])(?:\.ssh|\.copilot|\.workboard|\.aws|\.azure|\.kube|\.gnupg|\.git-credentials|\.netrc|_netrc|dev\.db)(?:$|[\s"'\\/:])/i.test(
+        commandText,
+      )
+    ) {
+      return true;
+    }
+    const envMatches = commandText.match(/(?:^|[\s"'\\/])(\.env(?:\.[a-z0-9_-]+)?)(?:$|[\s"'\\/:])/gi) ?? [];
+    return envMatches.some(
+      (token) => !/\.env\.(?:example|sample|template)\b/i.test(token),
+    );
+  }
+
+  private requiresInteractiveBoundaryApproval(
+    request: Parameters<PermissionHandler>[0],
+  ): boolean {
+    const candidatePaths = this.collectCandidatePaths(request);
+    if (candidatePaths.some((candidate) => isProtectedHostSecretPath(candidate))) {
+      return true;
+    }
+    if (
+      request.kind === "shell" &&
+      "fullCommandText" in request &&
+      typeof request.fullCommandText === "string" &&
+      this.shellCommandMentionsProtectedSecret(request.fullCommandText)
+    ) {
+      return true;
+    }
+    if ("requestSandboxBypass" in request && request.requestSandboxBypass === true) {
+      return true;
+    }
+    if (!this.policy.enforceWorkspaceBoundary) {
+      return false;
+    }
+    if (
+      request.kind === "url" ||
+      request.kind === "extension-env-access" ||
+      request.kind === "extension-permission-access" ||
+      request.kind === "extension-management"
+    ) {
+      return true;
+    }
+    if (this.policy.workspaceRoot) {
+      if (candidatePaths.some((candidate) => !pathIsWithin(this.policy.workspaceRoot!, candidate))) {
+        return true;
+      }
+      if (request.kind === "shell") {
+        if (
+          "resolvedWorkingDirectory" in request &&
+          typeof request.resolvedWorkingDirectory === "string" &&
+          !pathIsWithin(this.policy.workspaceRoot, request.resolvedWorkingDirectory)
+        ) {
+          return true;
+        }
+        if ("possibleUrls" in request && Array.isArray(request.possibleUrls) && request.possibleUrls.length > 0) {
+          return true;
+        }
+        if (
+          "fullCommandText" in request &&
+          typeof request.fullCommandText === "string" &&
+          /\b(?:Invoke-WebRequest|Invoke-RestMethod|curl(?:\.exe)?|wget(?:\.exe)?|Start-BitsTransfer)\b/i.test(
+            request.fullCommandText,
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   readonly onPermissionRequest: PermissionHandler = (request, invocation) => {
-    if (this.automaticApproval && !request.managedApprovalRequired && !invocation.managedSettingsEnabled) {
+    if (
+      this.automaticApproval &&
+      !request.managedApprovalRequired &&
+      !invocation.managedSettingsEnabled &&
+      !this.requiresInteractiveBoundaryApproval(request)
+    ) {
       return approveAll(request, invocation);
     }
     return new Promise((resolve) => {

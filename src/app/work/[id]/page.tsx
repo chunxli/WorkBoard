@@ -33,7 +33,7 @@ import type {
   WorkContextTier,
   WorkReasoningEffort,
 } from "@/components/WorkExecutionFields";
-import { readRunLogTail } from "@/lib/run-artifacts";
+import { assertSafeRunFilePath, readRunLogTail } from "@/lib/run-artifacts";
 import { isTerminalRunTrigger } from "@/lib/terminal-run";
 import { canCancelRun, getRunStatusMessage, TERMINAL_SYNCING_MESSAGE } from "@/lib/work-run-status";
 import { getRunStatusSnapshot } from "@/lib/run-status";
@@ -43,8 +43,18 @@ import CaseIqWorkPanel from "@/components/CaseIqWorkPanel";
 import CaseIqMcpConfiguration from "@/components/CaseIqMcpConfiguration";
 import WorkCapabilitiesPanel from "@/components/WorkCapabilitiesPanel";
 import { isCaseIqRuntime, runtimeProviderLabel, webFollowUpBlockedReason } from "@/lib/runtime-provider";
-import { pairedLaneInfo, pairedOutputFolder, pairedSessionId, pairedWorkLanes, type PairedWorkLane } from "@/lib/work-session-pair";
-import { assertPairedRunArtifactLocation, pairedWorkspacePath } from "@/lib/work-pair-directories";
+import {
+  isLegacyTwoLanePair,
+  pairedLaneInfo,
+  resolveWorkSessionSlots,
+  workSessionOutputRoot,
+  type ResolvedWorkSessionSlot,
+} from "@/lib/work-session-pair";
+import {
+  assertPairedRunArtifactLocation,
+  workSessionSlotWorkspacePath,
+  type PairWorkspaceWork,
+} from "@/lib/work-pair-directories";
 
 const workRunRelations = {
   terminalLaunches: { select: { id: true, status: true, errorMessage: true }, take: 1 },
@@ -53,17 +63,22 @@ const workRunRelations = {
 
 type DisplayRun = Prisma.RunGetPayload<{ include: typeof workRunRelations }>;
 
-async function pairedLaneDisplay(
-  work: { id: string; directoryPath: string; status: string },
-  pair: { cliSessionId: string; caseIqSessionId: string },
-  lane: PairedWorkLane,
+async function sessionSlotDisplay(
+  work: PairWorkspaceWork & { id: string; status: string },
+  slot: ResolvedWorkSessionSlot,
   canOpenLocal: boolean,
 ) {
-  const sessionId = pairedSessionId(pair, lane);
-  const executionPath = pairedWorkspacePath(work.directoryPath, pair, lane);
+  const sessionId = slot.sessionId;
+  const executionPath = workSessionSlotWorkspacePath(work.directoryPath, slot);
   const where: Prisma.RunWhereInput = {
-    workId: work.id, copilotSessionId: sessionId, engine: lane, providerId: lane === "CASEIQ" ? "caseiq" : null,
-    taskId: null, experimentVariantId: null, executionPath, trigger: { in: ["WORK", "FOLLOW_UP", "TERMINAL_RESUME"] },
+    workId: work.id,
+    copilotSessionId: sessionId,
+    engine: slot.engine,
+    providerId: slot.engine === "CASEIQ" ? "caseiq" : null,
+    taskId: null,
+    experimentVariantId: null,
+    executionPath,
+    trigger: { in: ["WORK", "FOLLOW_UP", "TERMINAL_RESUME"] },
   };
   const active = await prisma.run.findMany({
     where: { ...where, status: { in: ["PENDING", "RUNNING"] } },
@@ -77,8 +92,13 @@ async function pairedLaneDisplay(
   let artifactError = false;
   if (run?.logPath) {
     try {
-      await assertPairedRunArtifactLocation({ ...work, sessionPair: pair }, run);
-      initialLog = await readRunLogTail(run.logPath);
+      await assertPairedRunArtifactLocation(work, run);
+      const safeLog = await assertSafeRunFilePath(run.logPath, {
+        workDirectory: work.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: true,
+      });
+      initialLog = await readRunLogTail(safeLog);
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
         console.error("[Work Board] Could not read the initial paired Run log.", error);
@@ -100,12 +120,17 @@ async function pairedLaneDisplay(
       copilotSessionId: run.copilotSessionId,
       engine: run.engine,
       providerId: run.providerId,
-      work: { directoryPath: work.directoryPath, sessionPair: pair },
+      work,
     })) {
       terminalState = "ready";
     }
   }
   return {
+    slotKey: slot.slotKey,
+    label: slot.label,
+    engine: slot.engine,
+    model: run?.model ?? slot.model,
+    reasoningEffort: run?.reasoningEffort ?? slot.reasoningEffort,
     sessionId, runId: run?.id ?? null,
     initialLog,
     isLive: runIsActive,
@@ -166,6 +191,7 @@ export default async function WorkDetailPage({
     where: { id, userId },
     include: {
       sessionPair: true,
+      sessionSlots: { orderBy: { position: "asc" } },
       sourceRepo: { select: { id: true, name: true } },
       tasks: { orderBy: { updatedAt: "desc" }, select: { id: true, name: true, triggerType: true } },
       runs: {
@@ -187,11 +213,33 @@ export default async function WorkDetailPage({
     },
   });
   if (!work) notFound();
-  const requestHost = (await headers()).get("host") ?? "";
-  const canOpenLocal = localTerminalAvailable(requestHost) && (!work.hostname || work.hostname === hostname());
-  const pair = work.sessionPair;
-  const laneDisplays = pair
-    ? await Promise.all(pairedWorkLanes.map((lane) => pairedLaneDisplay(work, pair, lane, canOpenLocal)))
+  const requestHeaders = await headers();
+  const requestHost = requestHeaders.get("host") ?? "";
+  const forwardedHost = requestHeaders.get("x-forwarded-host");
+  const canOpenLocal =
+    localTerminalAvailable(requestHost, process.env, forwardedHost) &&
+    (!work.hostname || work.hostname === hostname());
+  const sessionSlots = resolveWorkSessionSlots(work);
+  const pair = Boolean(sessionSlots);
+  const slotDisplays = sessionSlots
+    ? await Promise.all(sessionSlots.map((slot) => sessionSlotDisplay(work, slot, canOpenLocal)))
+    : null;
+  const outputRoot = workSessionOutputRoot(work);
+  const firstCaseIqSessionId =
+    sessionSlots?.find((slot) => slot.engine === "CASEIQ")?.sessionId ??
+    work.sessionPair?.caseIqSessionId ??
+    null;
+  const multiSessionSummary = sessionSlots
+    ? isLegacyTwoLanePair(sessionSlots)
+      ? `${pairedLaneInfo.CLI.label} + ${pairedLaneInfo.CASEIQ.label}`
+      : `${sessionSlots.length} Sessions (${[
+          sessionSlots.filter((s) => s.engine === "CLI").length > 0
+            ? `${sessionSlots.filter((s) => s.engine === "CLI").length} CLI`
+            : "",
+          sessionSlots.filter((s) => s.engine === "CASEIQ").length > 0
+            ? `${sessionSlots.filter((s) => s.engine === "CASEIQ").length} CaseIQ`
+            : "",
+        ].filter(Boolean).join(" + ")})`
     : null;
 
   const skillComparisonSetting = process.env.WORKBOARD_SHOW_SKILL_COMPARISON?.trim().toLowerCase() ?? "";
@@ -249,7 +297,13 @@ export default async function WorkDetailPage({
     ? followUpParentCandidate
     : null);
   const latestLog = latestRun?.logPath
-    ? await readRunLogTail(latestRun.logPath).catch(() => "")
+    ? await assertSafeRunFilePath(latestRun.logPath, {
+        workDirectory: work.directoryPath,
+        executionPath: latestRun.executionPath,
+        isWorkRun: true,
+      })
+        .then((safeLog) => readRunLogTail(safeLog))
+        .catch(() => "")
     : "";
   const activeConflicts = await findActiveRunConflicts(userId, work.directoryPath);
   const followUpDirectory = followUpParent?.executionPath ?? work.directoryPath;
@@ -289,9 +343,11 @@ export default async function WorkDetailPage({
     <div className="work-detail-page space-y-1">
       <SessionConversation
         key={work.id}
-        paired={laneDisplays && pair ? { lanes: { CLI: laneDisplays[0], CASEIQ: laneDisplays[1] },
+        paired={slotDisplays && sessionSlots ? {
+          slots: slotDisplays,
           sendBlockedReason: work.status === "ARCHIVED" ? "Restore this Work before sending."
-            : !canOpenLocal || work.hostname !== hostname() ? "Open this Work on its local Windows host to send." : null } : undefined}
+            : !canOpenLocal || work.hostname !== hostname() ? "Open this Work on its local Windows host to send." : null,
+        } : undefined}
         workId={work.id}
         runId={latestRun?.id ?? null}
         runtimeEngine={latestRun?.engine ?? null}
@@ -317,7 +373,7 @@ export default async function WorkDetailPage({
                 <span className="break-all font-mono leading-5">{work.directoryPath}</span>
               </p>
               <div className="flex flex-wrap gap-2">
-                <MetaChip icon={Cpu}>{pair ? `${pairedLaneInfo.CLI.label} + ${pairedLaneInfo.CASEIQ.label}` : `Default ${work.defaultEngine}`}</MetaChip>
+                <MetaChip icon={Cpu}>{multiSessionSummary ?? `Default ${work.defaultEngine}`}</MetaChip>
                 <MetaChip icon={Bot}>{work.model ?? "Auto model"}</MetaChip>
                 <MetaChip icon={Clock3}>{work.timeoutSeconds ? `${work.timeoutSeconds}s timeout` : "No timeout"}</MetaChip>
                 {work.sourceRepo && <MetaChip icon={Boxes}>{work.sourceRepo.name}</MetaChip>}
@@ -362,9 +418,14 @@ export default async function WorkDetailPage({
         runError={latestRun && renderRunError(latestRun)}
         fileBrowser={<WorkFileBrowser
           workId={work.id}
-          pairedOutputRoot={pair ? pairedOutputFolder(pair) : undefined}
-          activeRunIds={laneDisplays
-            ? laneDisplays.flatMap((lane) => lane.runId && lane.isLive ? [lane.runId] : [])
+          pairedOutputRoot={outputRoot ?? undefined}
+          sessionScopes={sessionSlots?.map((slot) => ({
+            key: slot.slotKey,
+            label: slot.label,
+            folder: slot.folderName,
+          }))}
+          activeRunIds={slotDisplays
+            ? slotDisplays.flatMap((slot) => slot.runId && slot.isLive ? [slot.runId] : [])
             : latestRun && (latestRun.status === "PENDING" || latestRun.status === "RUNNING" || latestRunState?.displayStatus === "IN_TERMINAL" || latestRunState?.displayStatus === "SYNCING")
               ? [latestRun.id]
               : []}
@@ -388,9 +449,9 @@ export default async function WorkDetailPage({
           timeoutSeconds: work.timeoutSeconds,
         }}
       /> },
-        ...(pair || work.defaultEngine === "CASEIQ" || work.runs.some((run) => run.providerId === "caseiq") || panel === "mcp" ? [{
+        ...(firstCaseIqSessionId || work.defaultEngine === "CASEIQ" || work.runs.some((run) => run.providerId === "caseiq") || panel === "mcp" ? [{
           id: "mcp", label: "MCP configuration", content: <CaseIqMcpConfiguration workId={work.id}
-            initialSessionId={pair?.caseIqSessionId ?? sessionId ?? work.runs.find((run) => run.engine === "CASEIQ" && run.providerId === "caseiq")?.copilotSessionId ?? null} />,
+            initialSessionId={firstCaseIqSessionId ?? sessionId ?? work.runs.find((run) => run.engine === "CASEIQ" && run.providerId === "caseiq")?.copilotSessionId ?? null} />,
         }] : []),
         ...(work.runs.some((run) => run.providerId === "caseiq" && run.engine !== "CASEIQ") ? [{
           id: "caseiq", label: "CaseIQ Terminal (legacy)", content: <CaseIqWorkPanel workId={work.id}

@@ -43,6 +43,9 @@ if (scenario === 'hang') {
   } else if (scenario === 'fallback' && args[args.indexOf('--model') + 1] === 'unavailable') {
     process.stderr.write('Error: Model "unavailable" from --model flag is not available.\\n');
     process.exitCode = 1;
+  } else if (scenario === 'effort-stepdown' && args[args.indexOf('--effort') + 1] === 'max') {
+    process.stderr.write('Error: Reasoning effort "max" is not supported for model "gemini-4-carbon".\\n');
+    process.exitCode = 1;
   } else if (scenario === 'continue' && !args.some(arg => arg.startsWith('--resume='))) {
     emit({ type: 'tool.execution_start', data: { toolCallId: 'unfinished', toolName: 'synthetic' } });
   } else if (scenario === 'unicode') {
@@ -191,11 +194,13 @@ describe("native CLI process execution without SDK", () => {
     );
     await writeFile(
       path.join(withHttpSiqHome, "mcp-config.json"),
-      JSON.stringify({ mcpServers: { SupportIQ: { type: "http", url: "https://api.support.microsoft.com/v2/supportiq/mcp" } } }),
+      JSON.stringify({ mcpServers: { SupportIQ: { type: "http", url: "https://supportiq.example.test/v2/supportiq/mcp" } } }),
       "utf8",
     );
 
     vi.stubEnv("COPILOT_ENTRA_ONEAUTH", undefined);
+    vi.stubEnv("SUPPORTIQ_ALLOWED_HOSTS", "supportiq.example.test");
+    vi.stubEnv("SUPPORTIQ_MCP_URL", undefined);
     vi.stubEnv("COPILOT_HOME", withoutSiqHome);
     const plainInput = options();
     expect((await startCopilotRun(plainInput)).exitCode).toBe(0);
@@ -209,6 +214,23 @@ describe("native CLI process execution without SDK", () => {
     const [siqRecord] = await records(siqInput.runId);
     expect(siqRecord.entraOneAuth).toBeNull();
     expect(siqRecord.args).toContain("--additional-mcp-config");
+  });
+
+  it("automatically steps down unsupported reasoning effort (max -> high) and retries cleanly", async () => {
+    const input = {
+      ...options("effort-stepdown"),
+      model: "gemini-4-carbon",
+      reasoningEffort: "max",
+    };
+    const result = await startCopilotRun(input);
+    expect(result.exitCode).toBe(0);
+    const runs = await records(input.runId);
+    expect(runs).toHaveLength(2);
+    expect(runs[0].args).toEqual(expect.arrayContaining(["--effort", "max"]));
+    expect(runs[1].args).toEqual(expect.arrayContaining(["--effort", "high"]));
+    const log = await readFile(result.logPath, "utf8");
+    expect(log).toContain("Synthetic final response");
+    expect(log).toContain('Reasoning effort "max" is not supported by "gemini-4-carbon"; retrying with "high".');
   });
 
   it.each(["cancel", "timeout"] as const)("terminates only the owned CLI process tree on %s", async (kind) => {

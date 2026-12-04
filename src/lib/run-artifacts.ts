@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { appendFile, copyFile, lstat, mkdir, open, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, open, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
+import { redactSensitiveToolOutput, serializeRedactedSessionEvent } from "@/lib/secret-redaction";
 import type { WorkAttachment } from "@/lib/work-attachment-types";
 
 const RUN_LOG_TAIL_BYTES = 512 * 1024;
@@ -113,6 +115,59 @@ export interface WorkRunSnapshot {
   sessionEventCursorEnd?: number;
   taskId?: string | null;
   resourceName?: string | null;
+}
+
+export async function assertSafeRunFilePath(
+  filePath: string,
+  options: { workDirectory?: string | null; executionPath?: string | null; isWorkRun: boolean },
+): Promise<string> {
+  const resolvedTarget = path.resolve(/* turbopackIgnore: true */ stripWin32DevicePrefix(filePath));
+  const candidateRoots = options.isWorkRun
+    ? [options.workDirectory, options.executionPath]
+        .filter((item): item is string => Boolean(item && item.trim()))
+        .map((item) => path.resolve(/* turbopackIgnore: true */ stripWin32DevicePrefix(item)))
+    : [
+        path.join(/* turbopackIgnore: true */ process.cwd(), "data", "run-artifacts"),
+        path.join(/* turbopackIgnore: true */ process.cwd(), "data", "runs"),
+        ...(options.executionPath ? [path.resolve(/* turbopackIgnore: true */ stripWin32DevicePrefix(options.executionPath))] : []),
+      ];
+
+  const normalize = (value: string) => (process.platform === "win32" ? value.toLowerCase() : value);
+  const matchedRoot = candidateRoots.find((root) => {
+    const rel = path.relative(normalize(root), normalize(resolvedTarget));
+    return rel !== "" && !rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel);
+  });
+  if (!matchedRoot) {
+    throw new Error("Run artifact path is outside its owning directory");
+  }
+
+  const rootStat = await lstat(/* turbopackIgnore: true */ matchedRoot);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+    throw new Error("Run root directory is redirected");
+  }
+
+  const relativeParts = path.relative(matchedRoot, resolvedTarget).split(path.sep).filter(Boolean);
+  let cursor = matchedRoot;
+  for (const part of relativeParts) {
+    cursor = path.join(cursor, part);
+    const info = await lstat(/* turbopackIgnore: true */ cursor);
+    if (info.isSymbolicLink()) {
+      throw new Error("Redirected Run artifact is not permitted");
+    }
+  }
+
+  const [realRoot, realFile] = await Promise.all([
+    realpath(/* turbopackIgnore: true */ matchedRoot),
+    realpath(/* turbopackIgnore: true */ resolvedTarget),
+  ]);
+  const realRel = path.relative(normalize(realRoot), normalize(realFile));
+  if (!realRel || realRel.startsWith(`..${path.sep}`) || realRel === ".." || path.isAbsolute(realRel)) {
+    throw new Error("Run artifact escaped its owning directory");
+  }
+  if (options.isWorkRun && isProtectedHostSecretPath(realFile)) {
+    throw new Error("Protected host files cannot be read as Run artifacts");
+  }
+  return realFile;
 }
 
 export async function readRunLogTail(
@@ -252,12 +307,13 @@ export async function finalizeWorkRunArtifacts(options: {
   seal?: (digests: FinalRunArtifactDigests) => Promise<void>;
 }): Promise<void> {
   const { paths, snapshot } = options;
-  const result = options.finalOutput?.trim()
-    ? `${options.finalOutput.trim()}\n`
+  const scrubbedFinalOutput = options.finalOutput ? redactSensitiveToolOutput(options.finalOutput) : null;
+  const result = scrubbedFinalOutput?.trim()
+    ? `${scrubbedFinalOutput.trim()}\n`
     : snapshot.status === "UNKNOWN"
       ? `# Terminal state unknown\n\n${snapshot.errorMessage ?? "The Terminal state could not be confirmed."}\n`
     : snapshot.errorMessage
-      ? `# Run failed\n\n${snapshot.errorMessage}\n`
+      ? `# Run failed\n\n${redactSensitiveToolOutput(snapshot.errorMessage)}\n`
       : `# Run finished\n\nNo final assistant response was captured.\n`;
 
   const diffWrite = writeAtomic(paths.diff, options.diff);
@@ -315,11 +371,12 @@ export async function checkpointRunHistory(options: {
   events: unknown[];
   output: string | null;
 }): Promise<void> {
-  const history = options.events.map((event) => JSON.stringify(event)).join("\n");
+  const history = options.events.map((event) => serializeRedactedSessionEvent(event)).join("\n");
   const content = history ? `${history}\n` : "";
   await writeAtomic(options.paths.stdout, content);
   await writeAtomic(options.paths.transcript, content);
-  await writeAtomic(options.paths.result, options.output ? `${options.output.trim()}\n` : "");
+  const scrubbedOutput = options.output ? redactSensitiveToolOutput(options.output) : null;
+  await writeAtomic(options.paths.result, scrubbedOutput ? `${scrubbedOutput.trim()}\n` : "");
   await writeAtomic(options.paths.snapshot, `${JSON.stringify(options.snapshot, null, 2)}\n`);
 }
 
