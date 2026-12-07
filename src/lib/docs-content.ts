@@ -44,14 +44,39 @@ export const docsNavigation = [
 
 export const releaseNotes: ReleaseEntry[] = [
   {
-    date: "2026-11-27",
+    date: "2026-12-07",
     version: "Latest changes",
     status: "latest",
     title: {
-      zh: "近期源码更新：Saved prompts、双栏/CaseIQ Terminal 恢复、SupportIQ WAM 桥接与完整回复复制",
-      en: "Recent source updates: Saved prompts, paired/CaseIQ Terminal Resume, SupportIQ WAM bridge and full-reply copy",
+      zh: "近期源码更新：多会话并行启动（1–5 Session）、模型能力自适应、可折叠工作区、一键更新与全仓安全加固",
+      en: "Recent source updates: multi-session launch (1–5 sessions), model capability adaptation, collapsible layout, one-click updates and security hardening",
     },
     notes: [
+      {
+        title: "App Commit Display & One-Click Update",
+        zh: "顶部导航栏与 Settings → App version & updates 实时显示当前运行实例的 Git commit 短哈希与分支，定期（10 分钟缓存，支持手动 Check）检查 `origin/main` 最新提交。检测到新版本时在导航栏高亮提示，并在本机托管后台模式（`npm run background:start`）且处于干净的 `main` 分支、无活跃/排队 Run 时支持一键更新到最新 `origin/main`：后台独立更新进程安全执行 `git merge --ff-only`、依赖变更时自动运行 `npm ci`、执行 Prisma 生成/迁移与生产构建并重启服务，完成后页面自动刷新；若构建失败（且未应用新迁移）自动回退上一干净提交并恢复服务。",
+        en: "The top navigation bar and Settings → App version & updates display the running server's Git commit SHA and branch while checking `origin/main` (10-minute cache with manual Check). When newer commits are detected on a clean local `main` checkout running in managed background mode (`npm run background:start`) with no active/queued Runs, one-click Update fast-forwards `main`, runs `npm ci` when lockfiles change, applies Prisma generate/migrate, rebuilds, restarts the background service, and automatically reloads the page—attempting safe rollback and restart if a pre-migration build fails.",
+      },
+      {
+        title: "Multi-Session Launch (1–5 Concurrent Sessions)",
+        zh: "New work 启动模式升级为多选 Session 槽位：同一个 Work 可同时启动 1–5 个并发 Session，每个槽位可独立选择 **Copilot CLI** 或 **CaseIQ**，并单独配置模型、Context、Think effort、Agent 及 CaseIQ Support Packs / Case Number。并排视图支持为每个 Session 列独立拖动调节宽度并记住布局（含 **Reset widths** 一键复位），各分栏保留独立队列、输出目录、Terminal Resume 与单发/全发目标选择。",
+        en: "New work now supports launching 1–5 concurrent Session slots on a single Work, mixing **Copilot CLI** and **CaseIQ** freely with independent per-session Model, Context, Think effort, Agent, and CaseIQ Support Pack / Case Number settings. Side-by-side multi-session lanes support independent draggable column widths persisted in browser storage (with one-click **Reset widths**), independent queues, isolated result directories, per-lane Terminal Resume, and per-lane or all-session Follow Up targeting.",
+      },
+      {
+        title: "Model-Aware Think Effort & Context Adaptation",
+        zh: "结合当前 Copilot 账号的模型目录自动识别每个模型支持的 `Think effort` 档位与 `long_context` 能力：表单中自动禁用当前模型不支持的选项，并在 CLI / SDK / CaseIQ / Automation / Terminal 运行时遇到上游参数拒绝时自动逐级降档 effort 或回退默认上下文重试，不再因不兼容档位直接失败。",
+        en: "Model selection reads each model's supported `Think effort` tiers and `long_context` capability from the verified Copilot account catalog, disabling unsupported choices in Work/Automation forms and automatically stepping down reasoning effort or dropping `long_context` on runtime rejection across CLI, SDK, CaseIQ, Automation, and Terminal paths.",
+      },
+      {
+        title: "Collapsible Side Panels & On-Demand CaseIQ Banners",
+        zh: "Work 详情顶部工具栏新增左右侧边栏折叠按钮（`PanelLeft` / `PanelRight`），可一键收起左侧导航栏与右侧 Work files 面板为中间对话腾出全部宽度并记住折叠偏好；点击 **Open result files** 时自动展开右侧文件栏。CaseIQ 的 **SupportIQ sign-in** 与 **MCP tool approvals** 横幅默认隐藏，仅在实际需要登录或工具授权时按需显示。",
+        en: "Work detail toolbars add left and right panel collapse toggles (`PanelLeft` / `PanelRight`) with persisted state so Session Conversation can reclaim full viewport width (auto-expanding Work files when clicking **Open result files**). CaseIQ **SupportIQ sign-in** and **MCP tool approvals** banners stay hidden while idle/verified and surface only when sign-in or approval is needed.",
+      },
+      {
+        title: "Security, Privacy & Reliability Hardening",
+        zh: "全面加固本地优先与企业部署边界：默认模式 Copilot SDK 严格收紧自动批准白名单（禁止 shell 子表达式与自动执行 Git 命令）、全面隔离仓库本地 `.git/config` / `core.worktree` / `extensions.worktreeConfig` / 子模块递归、以 128 位 IPv6/IPv4 CIDR 过滤与 IP 固定代理消除远端 Git SSRF 与 DNS rebinding（可选 `WORKBOARD_ALLOWED_GIT_HOSTS` 白名单）、逐级校验 `.workboard` 防符号链接重定向与随机临时文件原子写入、增强多行 PEM 与 JSONL 密钥脱敏，并启用 SQLite WAL 模式与 SSE 附着追赶合并。",
+        en: "Broad security and reliability hardening: strict workspace-bounded SDK auto-approval allowlist (blocking shell subexpressions and automatic `git` execution), repo-local `.git/config` / `core.worktree` / `extensions.worktreeConfig` / submodule-recursion neutralization, 128-bit IPv6/IPv4 CIDR checks plus IP-pinned CONNECT/SSH Git remote guards (`WORKBOARD_ALLOWED_GIT_HOSTS`), segment-by-segment `.workboard` symlink/ACL enforcement with atomic exclusive temp files, bounded multi-line PEM & structured JSONL secret redaction, SQLite WAL mode, and attach-synchronized SSE log catch-up.",
+      },
       {
         title: "Available Skills & MCP Tabs",
         zh: "Session Conversation 左侧选项卡新增 **Skills** 与 **MCP**：按当前本机 Work 的活跃 Runtime（普通 Copilot CLI / SDK、CaseIQ 或配对双会话）按需发现并分组展示可用的工作区技能、个人技能（`~/.copilot/skills` 与 `skillDirectories`）、插件技能与 CaseIQ 运行时/支持包技能，以及已脱敏的 MCP 服务（标注传输方式、Windows WAM TSE Bridge 路由状态与 CaseIQ 审批模式，绝不读取或展示密钥/令牌）。支持关键字搜索、配对双会话按 Runtime 筛选、一键复制或点击 **Use in Follow Up** 直接插入输入框并返回对话。",
@@ -409,8 +434,8 @@ export const docsSections: DocsSection[] = [
       },
       {
         title: "Create Actions",
-        zh: "Create only 只保存；Create & Open Terminal 用保存后的 Prompt 启动第一个交互式 Terminal Session；本机 Windows 右起第二的 Create & Run Both (CLI + CaseIQ) 用同一份 Prompt 和附件同时启动独立的 Copilot CLI 与 CaseIQ Session；最右侧主按钮 Create & Run 在应用内启动所选 Runtime。",
-        en: "Create only saves; Create & Open Terminal starts the first interactive Terminal session; Create & Run Both (CLI + CaseIQ) (second from right on the local Windows host) starts paired Copilot CLI and CaseIQ Sessions from one saved Prompt and attachment set; Create & Run on the far right starts an in-app Run in the selected Runtime.",
+        zh: "Create only 只保存；Create & Open Terminal 用保存后的 Prompt 启动第一个交互式 Terminal Session；在 New work 的多会话启动模式中可配置 1–5 个并发 Session（自由组合 Copilot CLI 与 CaseIQ 并独立配置模型/Advanced 参数，兼容原有 Create & Run Both 双会话快捷流程）；最右侧主按钮 Create & Run 在应用内启动所选 Runtime 或已配置的多会话组。",
+        en: "Create only saves; Create & Open Terminal starts the first interactive Terminal session; New work supports configuring 1–5 concurrent Session slots (mixing Copilot CLI and CaseIQ with per-session model/Advanced settings, retaining Create & Run Both (CLI + CaseIQ) paired launch on the local Windows host); Create & Run on the far right starts the selected Runtime or multi-session group in-app.",
         href: "/work",
         label: "Create Work",
       },
@@ -435,13 +460,13 @@ export const docsSections: DocsSection[] = [
       },
       {
         title: "Paired Work Sessions",
-        zh: "本机 Windows 通过 Create & Run Both（或未运行且无 Automation 的 Work 在 Prompt → Run Both Sessions）建立 Copilot CLI 与 CaseIQ 配对会话。Both 视图并排展示两侧历史，可拖动分隔线记住比例，双击或按 Enter 恢复等宽，窄屏上下排列并提供 Jump to。Both 下使用 Send to both Sessions 同步发送同一条 Follow Up 与附件（任一侧不可接收时明确提示，不单边偷偷发送），提交后显示各侧 Accepted 或 Added to queue 回执链接；切到 Copilot CLI 或 CaseIQ 标签仅向该侧发送。各分栏标题栏均提供独立的 Terminal Resume 按钮（Copilot CLI 分栏使用原生 `copilot --resume`，CaseIQ 分栏使用 CaseIQ 原生启动器恢复对应 Session）与独立的 Raw output 视图切换。原 Work 目录保留共享输入，两侧分别在 `work-results-<CLI-session-id>\\copilot-cli` 与 `caseiq` 执行（指令边界，非系统文件沙箱），标题栏文件夹图标及 Work files 的 Shared / Copilot CLI / CaseIQ 可直接打开对应目录。",
-        en: "On the local Windows host, Create & Run Both (or Prompt → Run Both Sessions on an unrun Work without Automations) pairs independent Copilot CLI and CaseIQ Sessions. Both displays side-by-side histories with a draggable remembered split (double-click or Enter resets equal width; narrow screens stack with Jump to). Send to both Sessions dispatches one Follow Up and attachment set to both—blocking cleanly if either side is unavailable—and shows Accepted or Added to queue Run links; choosing Copilot CLI or CaseIQ targets only that Session. Each lane's toolbar also provides an independent Terminal Resume action (`copilot --resume` for Copilot CLI, and the native CaseIQ launcher for CaseIQ) alongside a separate Raw output toggle. The shared Work directory holds input while lanes execute in `work-results-<CLI-session-id>\\copilot-cli` and `caseiq` (instructional isolation, not an OS sandbox), with header folder icons and Shared / Copilot CLI / CaseIQ views in Work files.",
+        zh: "本机 Windows 支持在同一 Work 中配置 1–5 个并发 Session（自由组合多个 Copilot CLI 与 CaseIQ，每个 Session 可独立配置模型、Context、Think effort、Agent 与 CaseIQ 参数），并保留原有的 Create & Run Both（或未运行且无 Automation 的 Work 在 Prompt → Run Both Sessions）双会话入口。并排视图支持为每个 Session 分栏独立拖动调节宽度并记住布局（提供 Reset widths 一键复位，旧双栏也支持拖动比例与双击/按 Enter 恢复等宽），窄屏上下排列并提供 Jump to。使用 Send to both Sessions / Send to all Sessions 同步发送同一条 Follow Up 与附件（任一侧不可接收时明确提示，不单边偷偷发送），提交后显示各侧 Accepted 或 Added to queue 回执链接；切到单个 Session 标签仅向该 Session 发送。各分栏标题栏均提供独立的 Terminal Resume 按钮（Copilot CLI 分栏使用原生 `copilot --resume`，CaseIQ 分栏使用 CaseIQ 原生启动器恢复对应 Session）与独立的 Raw output 视图切换。原 Work 目录保留共享输入，各 Session 分别在 `work-results-<CLI-session-id>\\copilot-cli`、`caseiq` 或各自槽位子目录执行（指令边界，非系统文件沙箱），标题栏文件夹图标及 Work files 的 Shared / Copilot CLI / CaseIQ 可直接打开对应目录。",
+        en: "On the local Windows host, a single Work can launch 1–5 concurrent Sessions (mixing Copilot CLI and CaseIQ with independent per-session Model, Context, Think effort, Agent, and CaseIQ settings) alongside Create & Run Both (or Prompt → Run Both Sessions on an unrun Work without Automations). Side-by-side lanes support independent draggable column widths remembered per browser (with Reset widths; legacy pairs also remember split ratio and double-click/Enter resets equal width; narrow screens stack with Jump to). Send to both Sessions dispatches one Follow Up and attachment set across lanes—blocking cleanly if any side is unavailable—and shows Accepted or Added to queue Run links; choosing a single lane targets only that Session. Each lane's toolbar also provides an independent Terminal Resume action (`copilot --resume` for Copilot CLI, and the native CaseIQ launcher for CaseIQ) alongside a separate Raw output toggle. The shared Work directory holds input while lanes execute in `work-results-<CLI-session-id>\\copilot-cli`, `caseiq`, or per-slot subfolders (instructional isolation, not an OS sandbox), with header folder icons and Shared / Copilot CLI / CaseIQ views in Work files.",
       },
       {
         title: "Compact Work Details",
-        zh: "Work 详情和该页导航使用可用屏幕宽度，手机保留 16px、较大屏幕保留 24px 边距；其他页面仍居中。桌面分隔线两侧留有空隙，让会话正文和 Follow Up 输入框不紧贴侧栏。横向拖动 Conversation 两边的分隔线可分别调整左右栏宽度，当前浏览器会记住宽度；双击分隔线恢复该侧默认宽度，聚焦分隔线后也可用左右方向键调整。圆角工具栏随亮/暗主题着色并吸附在全局导航下，会话视图与当前 Run 分组显示，Follow Up 保持突出，复制路径、Explorer、VS Code、Terminal 恢复和归档直接以紧凑图标展开在栏上。点击名称旁的 Work details 可查看完整名称和元数据，不会推移对话。桌面工具栏控件高 32px，触控目标至少 44px，窄屏自动换行。默认显示 Conversation；执行设置、Prompt、Run history 在独立侧边选项卡中，窄屏改为横向选项卡。Follow Up 返回对话并聚焦草稿，输入框停靠面板底部，消息独立滚动。队列有等待消息时，工具栏保留当前 Run，不跳到队列尾部。历史数量仅表示已加载的 Run（包括等待中的消息），不是终身总数。右侧文件区可展开目录、在新标签页打开文件或插入路径，底部提供当前 Session 的 Pins；窄屏在 Files 选项卡访问。",
-        en: "Work details and its navigation use the available screen width with 16px mobile / 24px larger-screen gutters; other pages stay centered. Desktop dividers have space on both sides so messages and the Follow Up composer do not crowd the side panes. Drag the dividers beside Conversation to resize each visible side pane. The browser remembers the widths; double-click a divider to reset its side, or focus it and use the Left/Right arrow keys. A theme-tinted rounded toolbar stays below global navigation and groups session views and current Run controls, keeping Follow Up prominent with direct icon buttons for Copy path, Explorer, VS Code, Terminal Resume, and archiving right on the bar. Open Work details beside the title to read the full name and metadata without shifting the conversation. Controls are 32px on desktop, with at least 44px touch targets and wrapping on narrow screens. Conversation is the default; execution settings, Prompt and Run history use separate side tabs, horizontal on narrow screens. Follow Up focuses the draft; the composer stays docked while messages scroll independently. Waiting messages do not move the toolbar from the current Run to the queue tail. History counts loaded Runs, including waiting messages, not the lifetime total. The right pane expands folders, opens files or inserts paths, with this Session's Pins below; narrow screens use the Files tab.",
+        zh: "Work 详情和该页导航使用可用屏幕宽度，手机保留 16px、较大屏幕保留 24px 边距；其他页面仍居中。桌面分隔线两侧留有空隙，让会话正文和 Follow Up 输入框不紧贴侧栏。横向拖动 Conversation 两边的分隔线可分别调整左右栏宽度，当前浏览器会记住宽度；双击分隔线恢复该侧默认宽度，聚焦分隔线后也可用左右方向键调整。顶部工具栏另提供左右侧栏折叠按钮（PanelLeft / PanelRight）一键收起左侧边栏或右侧 Work files 为对话腾出完整宽度，并记住折叠偏好（点击打开结果文件时自动展开右侧栏）。圆角工具栏随亮/暗主题着色并吸附在全局导航下，会话视图与当前 Run 分组显示，Follow Up 保持突出，复制路径、Explorer、VS Code、Terminal 恢复和归档直接以紧凑图标展开在栏上。点击名称旁的 Work details 可查看完整名称和元数据，不会推移对话。桌面工具栏控件高 32px，触控目标至少 44px，窄屏自动换行。默认显示 Conversation；执行设置、Prompt、Run history 在独立侧边选项卡中，窄屏改为横向选项卡。CaseIQ 的 SupportIQ 登录与 MCP 工具审批横幅默认不显示，仅在实际需要操作时按需出现。Follow Up 返回对话并聚焦草稿，输入框停靠面板底部，消息独立滚动。队列有等待消息时，工具栏保留当前 Run，不跳到队列尾部。历史数量仅表示已加载的 Run（包括等待中的消息），不是终身总数。右侧文件区可展开目录、在新标签页打开文件或插入路径，底部提供当前 Session 的 Pins；窄屏在 Files 选项卡访问。",
+        en: "Work details and its navigation use the available screen width with 16px mobile / 24px larger-screen gutters; other pages stay centered. Desktop dividers have space on both sides so messages and the Follow Up composer do not crowd the side panes. Drag the dividers beside Conversation to resize each visible side pane. The browser remembers the widths; double-click a divider to reset its side, or focus it and use the Left/Right arrow keys. Top toolbar collapse buttons (PanelLeft / PanelRight) hide either side panel to give Conversation full width and persist across reloads (auto-expanding Work files when opening result files). A theme-tinted rounded toolbar stays below global navigation and groups session views and current Run controls, keeping Follow Up prominent with direct icon buttons for Copy path, Explorer, VS Code, Terminal Resume, and archiving right on the bar. Open Work details beside the title to read the full name and metadata without shifting the conversation. Controls are 32px on desktop, with at least 44px touch targets and wrapping on narrow screens. Conversation is the default; execution settings, Prompt and Run history use separate side tabs, horizontal on narrow screens. CaseIQ SupportIQ sign-in and MCP tool approval banners remain hidden while idle/verified and surface only when action is needed. Follow Up focuses the draft; the composer stays docked while messages scroll independently. Waiting messages do not move the toolbar from the current Run to the queue tail. History counts loaded Runs, including waiting messages, not the lifetime total. The right pane expands folders, opens files or inserts paths, with this Session's Pins below; narrow screens use the Files tab.",
       },
       {
         title: "Folder List and Work Name",
@@ -450,8 +475,8 @@ export const docsSections: DocsSection[] = [
       },
       {
         title: "Model Availability",
-        zh: "主模型与 Fallback 列表使用本机 CLI 支持名单及当前 Copilot 账户的模型目录和 policy。账户未提供、禁用或尚未启用的模型显示 Unavailable，灰色且不可选择；已保存的值仍保留并提示，不自动清空或改成 Auto。读取失败时明确标为 Unverified，保留候选项并可 Retry。目录信息短时缓存，Refresh models 可重新验证。仅查询元数据，不创建推理 Session、不发送收费测试 Prompt；不保证实时配额、网络或上下文/推理参数组合始终可用。Work 与 Automation 的模型选择行为保持一致。",
-        en: "Primary and fallback choices combine native CLI support IDs with the current Copilot account catalog and policy. Unlisted, disabled or not-enabled models remain visible as disabled Unavailable options. Saved values are retained with a warning, not cleared or silently changed to Auto. Failed verification explicitly marks choices Unverified with Retry. Metadata is cached briefly; Refresh models rechecks it. No inference session or paid test Prompt is created. Live quota, network and context/reasoning-parameter compatibility are not guaranteed. Work and Automation selectors use the same behavior.",
+        zh: "主模型与 Fallback 列表使用本机 CLI 支持名单及当前 Copilot 账户的模型目录和 policy，并同步解析每个模型支持的 Think effort 档位与 `long_context` 能力。账户未提供、禁用或尚未启用的模型显示 Unavailable，灰色且不可选择；表单自动禁用当前模型不支持的 Think effort 或 `long_context` 选项，运行时遇到上游拒绝时也会自动逐级降档 effort 或回退默认上下文重试。已保存的值仍保留并提示，不自动清空或改成 Auto。读取失败时明确标为 Unverified，保留候选项并可 Retry。目录信息短时缓存，Refresh models 可重新验证。仅查询元数据，不创建推理 Session、不发送收费测试 Prompt；不保证实时配额、网络或参数组合始终可用。Work 与 Automation 的模型选择行为保持一致。",
+        en: "Primary and fallback choices combine native CLI support IDs with the current Copilot account catalog and policy, also reading per-model supported Think effort tiers and `long_context` capability. Unlisted, disabled or not-enabled models remain visible as disabled Unavailable options, and unsupported effort/context options are disabled in forms with automatic runtime step-down/fallback if rejected upstream. Saved values are retained with a warning, not cleared or silently changed to Auto. Failed verification explicitly marks choices Unverified with Retry. Metadata is cached briefly; Refresh models rechecks it. No inference session or paid test Prompt is created. Live quota, network and context/reasoning-parameter compatibility are not guaranteed. Work and Automation selectors use the same behavior.",
       },
       {
         title: "Session Conversation",
@@ -722,6 +747,13 @@ export const docsSections: DocsSection[] = [
     },
     features: [
       {
+        title: "App Version & One-Click Updates",
+        zh: "顶部导航栏右侧与 Settings → App version & updates 显示当前运行服务的 Git commit 短哈希与分支，并自动检测 `origin/main` 是否有新提交。本机托管后台运行（`npm run background:start`）且工作区干净、处于 `main` 分支、无活跃/排队 Run 时，可一键拉取最新 `origin/main`、按需执行 `npm ci`、运行 Prisma 迁移与重新构建并重启后台服务，就绪后自动刷新页面；远端非本机访问或开发模式下仅展示版本信息并拒绝一键覆盖。",
+        en: "The top navigation bar and Settings → App version & updates show the running server's Git commit SHA and branch and check `origin/main` for newer commits. On a clean local `main` checkout running in managed background mode (`npm run background:start`) with no active/queued Runs, click Update to fast-forward `main`, run `npm ci` when lockfiles change, apply Prisma migrations, rebuild, restart the background server, and reload automatically; remote or dev instances remain read-only.",
+        href: "/settings#app-updates",
+        label: "App version & updates",
+      },
+      {
         title: "Execution Defaults",
         zh: "设置新 Work 与 Automation 的共享默认值；已存在项目继续使用自己的冻结配置。",
         en: "Set shared defaults for new Work and Automations; existing items retain their saved configuration.",
@@ -806,8 +838,8 @@ export const docsSections: DocsSection[] = [
       },
       {
         title: "Source Updates & Migrations",
-        zh: "Latest source 不表示运行中的后台版本已更新。完整 npm run background:restart 会停旧服务、生成 Prisma Client、应用 migration、构建并启动；有活跃 Run 时应先等待结束，避免打断执行。CaseIQ 与配对会话新增 WorkSessionPair 表及 Run.providerId 列，Pin 新增 WorkConversationPin 表，旧的 Run/Steering 附件元数据迁移仍需保留；不重置数据库，旧记录无需补附件、配对或 Pin。登录自启和 --skip-build 不代做迁移或构建。",
-        en: "Latest source does not mean a background instance is current. A full npm run background:restart stops the old server, generates Prisma Client, applies migrations, builds and starts; wait for active Runs first to avoid interrupting them. CaseIQ and paired sessions add WorkSessionPair and Run.providerId, Pins add WorkConversationPin, and older Run/Steering attachment migrations still apply. The database is not reset and older records need no attachment/Pin backfill. Login startup and --skip-build do not migrate or build.",
+        zh: "Latest source 不表示运行中的后台版本已更新。除了在导航栏版本标签或 Settings → App version & updates 一键更新到最新 `origin/main` 之外，也可在终端执行完整 npm run background:restart 停旧服务、生成 Prisma Client、应用 migration、构建并启动；有活跃 Run 时应先等待结束，避免打断执行。CaseIQ 与配对/多会话新增 WorkSessionPair / WorkSessionSlot 表及 Run.providerId 列，Pin 新增 WorkConversationPin 表，旧的 Run/Steering 附件元数据迁移仍需保留；不重置数据库，旧记录无需补附件、配对或 Pin。登录自启和 --skip-build 不代做迁移或构建。",
+        en: "Latest source does not mean a background instance is current. Alongside one-click updates to latest `origin/main` from the NavBar version badge or Settings → App version & updates, a full npm run background:restart stops the old server, generates Prisma Client, applies migrations, builds and starts; wait for active Runs first to avoid interrupting them. CaseIQ and paired/multi-session Work add WorkSessionPair, WorkSessionSlot and Run.providerId, Pins add WorkConversationPin, and older Run/Steering attachment migrations still apply. The database is not reset and older records need no attachment/Pin backfill. Login startup and --skip-build do not migrate or build.",
         code: "npm run background:restart\nnpm run background:status",
       },
       {

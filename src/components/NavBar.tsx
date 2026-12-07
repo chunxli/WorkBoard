@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { LayoutDashboard, LogIn, LogOut, Monitor } from "lucide-react";
+import AppVersionBadge from "@/components/AppVersionBadge";
 import GlobalSearch from "@/components/GlobalSearch";
 import NavLinks from "@/components/NavLinks";
 import ThemeToggle from "@/components/ThemeToggle";
 import { auth, signIn, signOut } from "@/auth";
+import { getRunningAppCommit } from "@/lib/app-update";
 import { authMode } from "@/lib/auth-mode";
 
 export default async function NavBar() {
@@ -11,6 +13,7 @@ export default async function NavBar() {
   const user = authMode === "local"
     ? { name: "Local", email: null }
     : session?.user;
+  const runningCommit = user ? getRunningAppCommit() : null;
 
   return (
     <nav className="sticky top-0 z-40 border-b border-neutral-800/90 bg-[var(--nav-background)] backdrop-blur-xl">
@@ -35,6 +38,7 @@ export default async function NavBar() {
           </div>
         )}
         <div className="order-2 ml-auto flex items-center gap-2 whitespace-nowrap text-sm lg:order-4 lg:ml-0">
+          {user && <AppVersionBadge initialCommit={runningCommit} />}
           <ThemeToggle />
           {authMode === "local" ? (
             <span

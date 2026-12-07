@@ -130,6 +130,10 @@ Run these from the Work Board project folder. Wait for active Runs to finish bef
 | `npm run background:restart` | 重新构建并重启，应用代码或配置更新。 | Rebuild and restart after code or configuration changes. |
 | `npm run background:stop` | 停止服务，并移除本项目的登录自启动项。 | Stop the server and remove this checkout's login autostart entry. |
 
+此外，顶部导航栏与 **Settings → App version & updates** 会显示当前运行的 Git commit 号并在检测到 `origin/main` 更新时提供一键更新（本机托管后台运行、干净 `main` 分支且无活跃 Run 时自动拉取、按需 `npm ci`、构建并重启）。
+
+The top navigation bar and **Settings → App version & updates** also display the running Git commit SHA and offer one-click updates to latest `origin/main` when running in managed background mode on a clean `main` branch with no active Runs.
+
 ## 7. 使用提示 / Good to Know
 
 | 中文 | English |

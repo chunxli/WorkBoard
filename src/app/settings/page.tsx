@@ -12,6 +12,7 @@ import { getUserExecutionDefaults } from "@/lib/user-execution-defaults";
 import SystemNotificationSettings from "@/components/SystemNotificationSettings";
 import { getSystemNotificationSettings } from "@/lib/notification-settings";
 import CaseIqMcpDefaultsSettings from "@/components/CaseIqMcpDefaultsSettings";
+import AppUpdateSettings from "@/components/AppUpdateSettings";
 
 function SettingsSection({
   id,
@@ -64,6 +65,10 @@ export default async function SettingsPage() {
   return (
     <div>
       <PageHeader eyebrow="Workspace configuration" title="Settings" />
+
+      <SettingsSection id="app-updates" title="App version & updates">
+        <AppUpdateSettings />
+      </SettingsSection>
 
       <SettingsSection id="execution-defaults" title="Execution defaults">
         <ExecutionDefaultsSettings initialValue={executionDefaults} />

@@ -130,7 +130,7 @@ SupportIQ 认证独立于 WorkBoard 网站登录、GitHub Copilot 登录和 GitH
 
 ### 网页手动登录入口
 
-1. 在 **CaseIQ Runtime** 的 Work Conversation 空闲/已核验状态下，顶部保留默认折叠的 **SupportIQ sign-in** banner；当检测到需要登录或正在执行认证流程时，顶部重复横幅自动隐藏，仅在底部输入框/会话栏上方显示紧凑登录引导。若当前有活跃或排队的 CaseIQ Run 阻塞认证，可直接点击 **Stop Run & sign in to SupportIQ** 立即取消阻塞中的 CaseIQ Run（不影响配对双会话中独立运行的 Copilot CLI 分栏）并自动拉起认证窗口。**Trust this Work's exact folder** 默认勾选，只作用于当前 Work 的准确目录及私有 Session；用户可取消，同一页面中该 Work 的明确选择不会因 Follow Up 换 Run 而被重置。
+1. 在 **CaseIQ Runtime** 的 Work Conversation 中，**SupportIQ sign-in** 与 **MCP tool approvals** 横幅默认不显示，仅在检测到需要登录、正在认证、发生阻塞错误或存在待审批工具时才按需出现；认证进行中顶部不重复显示横幅，仅保留底部紧凑引导。多 CaseIQ Session 的认证状态按 `(workId, sessionId)` 独立追踪，互不覆盖。若当前有活跃或排队的 CaseIQ Run 阻塞认证，可直接点击 **Stop Run & sign in to SupportIQ** 立即取消阻塞中的 CaseIQ Run（不影响同一 Work 中独立运行的 Copilot CLI 或其他 CaseIQ 分栏）并自动拉起认证窗口。**Trust this Work's exact folder** 默认勾选，只作用于当前 Work 的准确目录及私有 Session；用户可取消，同一页面中该 Work 的明确选择不会因 Follow Up 换 Run 而被重置。
 2. 也可在 Follow Up 输入确切的 `/mcp auth SupportIQ`。WorkBoard 将它当作本地认证动作，而不是用户 Prompt；不创建 Follow Up Run、不中转给模型。包含其他文字的自然语言请求仍是普通 Prompt，不能代替此入口；认证命令不能附带文件。
 3. 点击登录按钮时，WorkBoard 先将固定的 `/mcp auth SupportIQ` 复制到剪贴板，成功时显示 **Command copied**；另有 **Copy authentication command** 手动复制按钮。浏览器拒绝复制时显示错误和手动输入回退，不伪装成复制成功，也不因此禁止打开认证窗口。将命令粘贴到原生窗口执行，在官方页面选择 TSE 账户；WorkBoard 不代填凭据或批准原生提示。
 4. 打开的窗口调用原 CaseIQ 启动器，恢复当前 Work 的准确原生 Session。WorkBoard 自有观察扩展只附加该 Session，查询真实 MCP 状态、live `tools/list` 并再次核对仍为 `connected`，同时执行运行时只读 `mcp.oauth.probe` 观察 OAuth 令牌；不能仅凭可列工具断言登录有效；不创建 SDK Run、不发送模型 Prompt、不调用案件工具或读取 Token。
@@ -258,9 +258,9 @@ Work Detail 状态栏按当前实际 Run 的 provider 显示与应用森林绿�
 
 ## 同一 Work 双 Session
 
-在本机 Windows 的 **New Work** 输入一份 Prompt、选择目录并添加所需附件，然后点击 **Create & Run Both**。普通 **Create & Run** 仍只启动选定的 Runtime。未运行过且没有 Automation 的 Work 也可在 **Prompt → Run Both Sessions** 启动配对；已有 Session 的 Work 不自动转换或重放。
+在本机 Windows 的 **New Work** 中，现在可自由配置 **1–5 个并发 Session 槽位**（每个槽位可独立选择 **Copilot CLI** 或 **CaseIQ**，并单独配置模型、Context、Think effort、Agent 及 CaseIQ Support Packs / Case Number），同时兼容原有的 **Create & Run Both** 配对快捷启动。普通 **Create & Run** 按已配置的单个或多个槽位启动。未运行过且没有 Automation 的 Work 也可在 **Prompt → Run Both Sessions** 启动配对；已有 Session 的 Work 不自动转换或重放。
 
-- **Conversation → Both**：宽屏并排显示两份独立历史。拖动中间分隔线可给一侧更多空间，刷新保留比例；双击或在分隔线上按 **Enter** 恢复等宽，方向键也可以调整。空间不足时上下排列，用 **Jump to** 跳到任一侧，不改变双发目标。手机窄屏可以滚动页面到下方输入框，不会为固定输入框而压缩对话区。**Send to both Sessions** 发送同一条 Follow Up 和同一份附件。
+- **多栏并排 / Conversation → Both**：宽屏并排显示多个独立历史分栏。每个分栏右侧均提供独立分隔线，可自由拖动调节不同 Session Conversation 的列宽并自动持久化到当前浏览器，提供 **Reset widths** 一键复位（旧双栏也支持拖动比例与双击/按 **Enter** 恢复等宽）；顶部工具栏支持折叠左右两侧边栏（**PanelLeft / PanelRight**）为中间对话腾出全部空间。空间不足时上下排列，用 **Jump to** 跳到任一侧，不改变群发目标。手机窄屏可以滚动页面到下方输入框，不会为固定输入框而压缩对话区。**Send to both Sessions / Send to all Sessions** 发送同一条 Follow Up 和同一份附件。
 - **Copilot CLI / CaseIQ**：只聚焦该 Session，刷新仍保留所选视图。Follow Up 上方会标出目标和每侧的 **Ready / Will queue / Unavailable**；如果双发不可用，会说明哪一侧有阻碍。切换 Tab 不清空当前草稿；提交或确认结果前，发送目标保持锁定。
 - **Follow Up 回执**：确认提交后，输入框下方分别显示每侧是 **Accepted** 还是 **Added to queue**。点击对应项会在新标签页打开准确的 Run，不离开当前草稿。回执记录的是提交结果，不代表 Run 已经完成；它保留在当前页面，直到有新的确认回执或手动关闭。
 - **阅读旧消息时不跳页**：提交和新消息不会把正在读历史的一侧拉到底部。若有新消息，该侧标题栏的向下箭头会亮起提示，点击才跳到最新消息；另一侧的滚动位置不受影响。

@@ -23,11 +23,15 @@ process-local `copilot` function forwards version checks and delegates the
 launcher's actual invocation to the resolved native executable. This depends on
 the verified launcher implementation, not a CaseIQ-supported machine API.
 
-Web prompt mode requires a resolved, version-verified PowerShell 7+ executable.
+Web prompt mode requires a resolved, version-verified PowerShell 7+ executable
+(resolved via absolute `%SystemRoot%\System32\where.exe` with `cwd: System32` so
+untrusted working directories cannot hijack system executables).
 Windows PowerShell 5.1 can reject existing launcher-generated paths over 260
 characters. Missing or invalid Core versions make web execution unavailable;
 the adapter does not silently retry with 5.1, install system components, or
 change execution/long-path policies. The legacy Terminal host is unchanged.
+Authentication records for multi-session Works are scoped per `(workId, sessionId)`
+so concurrent CaseIQ lanes never overwrite each other's sign-in or recovery state.
 
 ## Offline verification
 
