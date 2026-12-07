@@ -21,6 +21,9 @@ import {
   isProtectedHostSecretPath,
   stripWin32DevicePrefix,
 } from "@/lib/native-runtime-paths";
+import { ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
+
+export { ensurePrivateBoardDirectoryAcl, ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
 
 const WORKBOARD_DIRECTORY = ".workboard";
 const INDEX_SCHEMA_VERSION = 1;
@@ -236,55 +239,15 @@ async function copyLinkedWorktree(source: string, destination: string): Promise<
   await runCommand("git", ["reset", "--mixed", sourceHead, "--"], destination);
 }
 
-let cachedWindowsSidPromise: Promise<string | null> | null = null;
-const securedWorkboardDirs = new Set<string>();
-
-function getWindowsCurrentUserSid(): Promise<string | null> {
-  if (cachedWindowsSidPromise) return cachedWindowsSidPromise;
-  const whoami = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe");
-  cachedWindowsSidPromise = runCommand(whoami, ["/user", "/fo", "csv", "/nh"], process.cwd())
-    .then((stdout) => {
-      const match = stdout.trim().match(/,"?(S-1-[0-9-]+)"?\s*$/m);
-      return match ? match[1] : null;
-    })
-    .catch(() => null);
-  return cachedWindowsSidPromise;
-}
-
-async function ensurePrivateBoardDirectoryAcl(filePath: string): Promise<void> {
-  if (process.platform !== "win32") return;
-  const segments = path.resolve(filePath).split(path.sep);
-  const boardIdx = segments.findIndex((segment) => segment.toLowerCase() === WORKBOARD_DIRECTORY);
-  if (boardIdx <= 0) return;
-  const boardDir = segments.slice(0, boardIdx + 1).join(path.sep);
-  const key = boardDir.toLowerCase();
-  if (securedWorkboardDirs.has(key)) return;
-  const boardInfo = await lstat(boardDir).catch(() => null);
-  if (!boardInfo?.isDirectory() || boardInfo.isSymbolicLink()) {
-    throw new WorkFileError("invalid_path", "Refusing redirected .workboard directory");
-  }
-  const realBoardDir = await realpath(boardDir).catch(() => null);
-  if (!realBoardDir || canonicalizeWorkPath(realBoardDir) !== canonicalizeWorkPath(boardDir)) {
-    throw new WorkFileError("invalid_path", "Refusing redirected .workboard directory");
-  }
-  const sid = await getWindowsCurrentUserSid();
-  if (!sid) return;
-  const icacls = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
-  await runCommand(
-    icacls,
-    [boardDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", `*${sid}:(OI)(CI)F`, "/c"],
-    process.cwd(),
-  ).then(
-    () => {
-      securedWorkboardDirs.add(key);
-    },
-    () => {},
-  );
-}
-
 async function writeAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  await ensurePrivateBoardDirectoryAcl(filePath);
+  try {
+    await ensureSafeWorkboardDirectory(path.dirname(filePath));
+  } catch (error) {
+    throw new WorkFileError(
+      "invalid_path",
+      error instanceof Error ? error.message : "Refusing redirected .workboard directory",
+    );
+  }
   const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
   try {

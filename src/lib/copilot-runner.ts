@@ -11,7 +11,7 @@ import {
 } from "@/lib/copilot-entra";
 import { stepDownReasoningEffort } from "@/lib/copilot-model-catalog";
 import { stopCopilotProcess } from "@/lib/copilot-process";
-import { redactJsonlLine, redactSensitiveToolOutput } from "@/lib/secret-redaction";
+import { createLineStreamRedactor, redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { ensureWindowsCredentialManagerHeadroom } from "@/lib/windows-credential-manager";
 import { workspaceInstructionEnvironment, type PairedCopilotWorkspace } from "@/lib/work-pair-directories";
 import {
@@ -282,15 +282,15 @@ function buildArgs(
 }
 
 export function isModelUnavailableError(output: string): boolean {
-  return /^Error:\s+Model ".+" from --model flag is not available\.?\s*$/im.test(output);
+  return /(?:^Error:\s+|:\s+)Model ".+"(?: from --model flag)? is not available\.?(?:\s|$)/im.test(output);
 }
 
 export function isUnsupportedReasoningEffortError(output: string): boolean {
-  return /^Error:\s+Reasoning effort ".+" is not supported for model ".+"\.?\s*$/im.test(output);
+  return /(?:^Error:\s+|:\s+)?Reasoning effort(?: ".+")? is not supported (?:for model|when using the) ".+"\.?(?:\s|$)/im.test(output);
 }
 
 export function isUnsupportedContextTierError(output: string): boolean {
-  return /^Error:\s+Context(?: tier)? ".+" is not supported for model ".+"\.?\s*$/im.test(output);
+  return /(?:^Error:\s+|:\s+)?Context(?: tier)?(?: ".+")? is not supported (?:for model|when using the) ".+"\.?(?:\s|$)/im.test(output);
 }
 
 /**
@@ -353,7 +353,8 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
   let fallbackAttempted = false;
   let activeContextTier: string | null = opts.contextTier ?? null;
   let activeReasoningEffort: string | null = opts.reasoningEffort ?? null;
-  let capabilityRetryCount = 0;
+  let effortRetryCount = 0;
+  let contextTierDropped = false;
   const maxIncompleteContinuations = opts.maxIncompleteContinuations ?? 0;
 
   return new Promise((resolve) => {
@@ -440,9 +441,17 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
       child.stdin.end();
       let stdoutCarry = "";
       let stderrCarry = "";
-      const emitRedactedLines = (lines: string[], trailingNewline: boolean, streamLogPath?: string) => {
+      const stdoutRedactor = createLineStreamRedactor();
+      const stderrRedactor = createLineStreamRedactor();
+      const emitRedactedLines = (
+        lines: string[],
+        trailingNewline: boolean,
+        which: "stdout" | "stderr",
+        streamLogPath?: string,
+      ) => {
         if (lines.length === 0) return;
-        const redactedLines = lines.map((line) => redactJsonlLine(line));
+        const redactor = which === "stdout" ? stdoutRedactor : stderrRedactor;
+        const redactedLines = lines.map((line) => redactor(line));
         const outputBlock = redactedLines.join("\n") + (trailingNewline ? "\n" : "");
         recentOutput = (recentOutput + outputBlock).slice(-16_384);
         pendingWrites = pendingWrites.then(async () => {
@@ -467,7 +476,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         if (which === "stdout") stdoutCarry = nextCarry;
         else stderrCarry = nextCarry;
         if (parts.length > 0) {
-          emitRedactedLines(parts, true, streamLogPath);
+          emitRedactedLines(parts, true, which, streamLogPath);
         }
       };
 
@@ -482,11 +491,11 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         rootFinalOutput: string | null = null
       ) => {
         if (stdoutCarry) {
-          emitRedactedLines([stdoutCarry], false, opts.stdoutLogPath);
+          emitRedactedLines([stdoutCarry], false, "stdout", opts.stdoutLogPath);
           stdoutCarry = "";
         }
         if (stderrCarry) {
-          emitRedactedLines([stderrCarry], false, opts.stderrLogPath);
+          emitRedactedLines([stderrCarry], false, "stderr", opts.stderrLogPath);
           stderrCarry = "";
         }
         await pendingWrites;
@@ -550,11 +559,11 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         clearTimeout(timer);
         clearInterval(statsTimer);
         if (stdoutCarry) {
-          emitRedactedLines([stdoutCarry], false, opts.stdoutLogPath);
+          emitRedactedLines([stdoutCarry], false, "stdout", opts.stdoutLogPath);
           stdoutCarry = "";
         }
         if (stderrCarry) {
-          emitRedactedLines([stderrCarry], false, opts.stderrLogPath);
+          emitRedactedLines([stderrCarry], false, "stderr", opts.stderrLogPath);
           stderrCarry = "";
         }
         const cancelled = cancelledRunIds.has(opts.runId);
@@ -563,11 +572,19 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           ? await readCopilotSessionInsights(opts.sessionId, sessionEventCursor).catch(() => null)
           : null;
         const completion = sessionAttemptInsights?.completion ?? outputCompletion;
+        const writeRetryNotice = async (notice: string) => {
+          emitter.emit("event", { type: "line", data: notice } satisfies CopilotRunEvent);
+          await appendFile(logPath, `${notice}\n`).catch(() => {});
+          if (opts.stdoutLogPath) {
+            await appendFile(opts.stdoutLogPath, `${notice}\n`).catch(() => {});
+          }
+        };
+
         const shouldStepDownEffort =
           code !== 0 &&
           !timedOut &&
           !cancelled &&
-          capabilityRetryCount < 4 &&
+          effortRetryCount < 4 &&
           Boolean(activeReasoningEffort) &&
           isUnsupportedReasoningEffortError(recentOutput);
 
@@ -575,14 +592,13 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           await pendingWrites;
           runProcesses.delete(opts.runId);
           runStats.delete(opts.runId);
-          capabilityRetryCount++;
+          effortRetryCount++;
           const previousEffort = activeReasoningEffort;
           activeReasoningEffort = stepDownReasoningEffort(previousEffort);
           const notice = activeReasoningEffort
             ? `[CodeBoard] Reasoning effort "${previousEffort}" is not supported by "${model ?? "default"}"; retrying with "${activeReasoningEffort}".`
             : `[CodeBoard] Reasoning effort "${previousEffort}" is not supported by "${model ?? "default"}"; retrying with model default effort.`;
-          emitter.emit("event", { type: "line", data: notice } satisfies CopilotRunEvent);
-          await appendFile(logPath, `${notice}\n`).catch(() => {});
+          await writeRetryNotice(notice);
           const nextSessionCursor = sessionAttemptInsights?.eventCount ?? sessionEventCursor;
           startAttempt(
             model,
@@ -598,7 +614,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           code !== 0 &&
           !timedOut &&
           !cancelled &&
-          capabilityRetryCount < 3 &&
+          !contextTierDropped &&
           activeContextTier === "long_context" &&
           isUnsupportedContextTierError(recentOutput);
 
@@ -606,11 +622,10 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           await pendingWrites;
           runProcesses.delete(opts.runId);
           runStats.delete(opts.runId);
-          capabilityRetryCount++;
+          contextTierDropped = true;
           activeContextTier = null;
           const notice = `[CodeBoard] Context tier "long_context" is not supported by "${model ?? "default"}"; retrying with default context.`;
-          emitter.emit("event", { type: "line", data: notice } satisfies CopilotRunEvent);
-          await appendFile(logPath, `${notice}\n`).catch(() => {});
+          await writeRetryNotice(notice);
           const nextSessionCursor = sessionAttemptInsights?.eventCount ?? sessionEventCursor;
           startAttempt(
             model,
@@ -635,9 +650,12 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           runProcesses.delete(opts.runId);
           runStats.delete(opts.runId);
           fallbackAttempted = true;
+          activeReasoningEffort = opts.reasoningEffort ?? null;
+          activeContextTier = opts.contextTier ?? null;
+          effortRetryCount = 0;
+          contextTierDropped = false;
           const notice = `[CodeBoard] Model "${model}" is unavailable; retrying with fallback "${fallbackModel}".`;
-          emitter.emit("event", { type: "line", data: notice } satisfies CopilotRunEvent);
-          await appendFile(logPath, `${notice}\n`).catch(() => {});
+          await writeRetryNotice(notice);
           const nextSessionCursor = sessionAttemptInsights?.eventCount ?? sessionEventCursor;
           startAttempt(
             fallbackModel,
@@ -656,6 +674,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         const failedWithoutFinal =
           completion.failedSubagents.length > 0 && completionEvidenceMissing;
         const abortedWithoutFinal = completion.aborted && completionEvidenceMissing;
+        const sessionTailIncomplete = Boolean(sessionAttemptInsights?.incompleteTail);
         const sessionEvidenceUnavailable =
           (opts.outputFormat ?? "text") === "text" &&
           Boolean(opts.sessionId) &&
@@ -667,6 +686,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           !timedOut &&
           !cancelled &&
           (sessionEvidenceUnavailable ||
+            sessionTailIncomplete ||
             (completionEvidenceAvailable &&
               (completion.openSubagents.length > 0 ||
                 completion.openTools.length > 0 ||
@@ -682,7 +702,9 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           await pendingWrites;
           runProcesses.delete(opts.runId);
           runStats.delete(opts.runId);
-          const issue = completion.openSubagents.length
+          const issue = sessionTailIncomplete
+            ? "the session history ended with an incomplete record"
+            : completion.openSubagents.length
             ? `${completion.openSubagents.length} background sub-agent(s) were still active (${completion.openSubagents.map((agent) => agent.name).join(", ")})`
             : completion.openTools.length
               ? `${completion.openTools.length} tool call(s) were still active (${completion.openTools.map((tool) => tool.name).join(", ")})`
@@ -712,7 +734,9 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         }
 
         const incompleteReason = incompleteRun
-          ? completion.openSubagents.length
+          ? sessionTailIncomplete
+            ? `Copilot session history ended with an incomplete record after ${continuationCount} automatic continuation attempt(s).`
+            : completion.openSubagents.length
             ? `Copilot exited with ${completion.openSubagents.length} unfinished background sub-agent(s) after ${continuationCount} automatic continuation attempt(s).`
             : completion.openTools.length
               ? `Copilot exited with ${completion.openTools.length} unfinished tool call(s) after ${continuationCount} automatic continuation attempt(s).`

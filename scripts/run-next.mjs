@@ -17,8 +17,16 @@ if (action !== "dev" && action !== "start") {
 const root = path.resolve(import.meta.dirname, "..");
 const nextBin = path.join(root, "node_modules", "next", "dist", "bin", "next");
 ensurePrivateDirectory(path.join(root, "data"));
-for (const secretFile of [".env", "dev.db", "dev.db-wal", "dev.db-shm"]) {
-  ensurePrivateFilePermissions(path.join(root, secretFile));
+ensurePrivateFilePermissions(path.join(root, ".env"));
+const rawDatabaseUrl = (process.env.DATABASE_URL ?? "file:./dev.db").trim();
+if (rawDatabaseUrl.toLowerCase().startsWith("file:")) {
+  const filePart = rawDatabaseUrl.slice("file:".length).split("?")[0]?.trim();
+  if (filePart && filePart !== ":memory:") {
+    const dbPath = path.isAbsolute(filePart) ? path.resolve(filePart) : path.resolve(root, filePart);
+    for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+      ensurePrivateFilePermissions(candidate);
+    }
+  }
 }
 if (action === "start") await protectRuntimeTraces(root);
 const mode = resolveRuntimeAuthMode();

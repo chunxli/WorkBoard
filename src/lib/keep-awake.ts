@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
+import path from "node:path";
 
 let keepAwakeProcess: ReturnType<typeof spawn> | null = null;
 
@@ -9,6 +10,7 @@ export function preventSystemSleep(): void {
 
   const platform = os.platform();
   if (platform === "win32") {
+    const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
     const script = [
       "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class CodeBoardPower { [DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint flags); }'",
       "[CodeBoardPower]::SetThreadExecutionState(0x80000001) | Out-Null",
@@ -16,9 +18,9 @@ export function preventSystemSleep(): void {
     ].join("; ");
 
     keepAwakeProcess = spawn(
-      "powershell.exe",
+      path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-      { stdio: "ignore", windowsHide: true }
+      { cwd: system32, stdio: "ignore", windowsHide: true }
     );
     keepAwakeProcess.on("error", handleStartError);
     keepAwakeProcess.on("exit", () => {

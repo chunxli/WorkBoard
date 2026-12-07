@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { stat } from "node:fs/promises";
 import path from "node:path";
-import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
+import { isDisallowedUncPath, isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 
 export async function resolveExplorerDirectory(directoryPath: string): Promise<string> {
   const trimmed = directoryPath.trim();
@@ -11,7 +11,10 @@ export async function resolveExplorerDirectory(directoryPath: string): Promise<s
   if (isDisallowedUncPath(trimmed)) {
     throw new Error("UNC network paths are disabled by default");
   }
-  const resolved = path.resolve(trimmed);
+  const resolved = path.resolve(stripWin32DevicePrefix(trimmed));
+  if (isDisallowedUncPath(resolved)) {
+    throw new Error("UNC network paths are disabled by default");
+  }
   if (isProtectedHostSecretPath(resolved)) {
     throw new Error("Protected host secret directory cannot be opened");
   }
@@ -23,7 +26,9 @@ export async function resolveExplorerDirectory(directoryPath: string): Promise<s
 export async function openDirectoryInExplorer(directoryPath: string): Promise<void> {
   if (process.platform !== "win32") throw new Error("Windows Explorer is only available on Windows");
   const resolved = await resolveExplorerDirectory(directoryPath);
-  const child = spawn("explorer.exe", [resolved], {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const child = spawn(path.join(systemRoot, "explorer.exe"), [resolved], {
+    cwd: systemRoot,
     detached: true,
     stdio: "ignore",
     windowsHide: false,

@@ -100,6 +100,81 @@ describe("managed runtime interactions", () => {
     runtime.close();
     await pending;
   });
+
+  it("gates MCP calls, .git/config writes, and network/eval shell commands when workspace boundary is enforced", async () => {
+    const runtime = new ManagedRuntime("session", true, true, {
+      workspaceRoot: "C:\\workspace\\demo",
+      enforceWorkspaceBoundary: true,
+    });
+    const mcpReq = runtime.onPermissionRequest(
+      { kind: "mcp", serverName: "external", toolName: "send_email", toolTitle: "Send email", readOnly: false },
+      { sessionId: "session" },
+    );
+    const gitWriteReq = runtime.onPermissionRequest(
+      { kind: "write", fileName: "C:\\workspace\\demo\\.git\\config", intention: "Edit git config", diff: "", canOfferSessionApproval: false },
+      { sessionId: "session" },
+    );
+    const shellReq = runtime.onPermissionRequest(
+      {
+        kind: "shell",
+        fullCommandText: "node run.mjs",
+        intention: "Run local script",
+        commands: [],
+        possiblePaths: [],
+        possibleUrls: [],
+        hasWriteFileRedirection: false,
+        canOfferSessionApproval: false,
+      },
+      { sessionId: "session" },
+    );
+    const gitAttrsReq = runtime.onPermissionRequest(
+      { kind: "write", fileName: "C:\\workspace\\demo\\.gitattributes::$DATA", intention: "Edit attributes via ADS", diff: "", canOfferSessionApproval: false },
+      { sessionId: "session" },
+    );
+    const gitDiffOutputReq = runtime.onPermissionRequest(
+      {
+        kind: "shell",
+        fullCommandText: "git diff --output=.git/hooks/pre-commit",
+        intention: "Write via git diff --output",
+        commands: [],
+        possiblePaths: [],
+        possibleUrls: [],
+        hasWriteFileRedirection: false,
+        canOfferSessionApproval: false,
+      },
+      { sessionId: "session" },
+    );
+    const subexprReq = runtime.onPermissionRequest(
+      {
+        kind: "shell",
+        fullCommandText: "ls (node -e 'console.error(123)')",
+        intention: "Subexpression bypass",
+        commands: [],
+        possiblePaths: [],
+        possibleUrls: [],
+        hasWriteFileRedirection: false,
+        canOfferSessionApproval: false,
+      },
+      { sessionId: "session" },
+    );
+    const gitStatusReq = runtime.onPermissionRequest(
+      {
+        kind: "shell",
+        fullCommandText: "git status",
+        intention: "Git status can trigger repo-local fsmonitor",
+        commands: [],
+        possiblePaths: [],
+        possibleUrls: [],
+        hasWriteFileRedirection: false,
+        canOfferSessionApproval: false,
+      },
+      { sessionId: "session" },
+    );
+    const snapshot = await runtime.snapshot();
+    expect(snapshot.requests).toHaveLength(7);
+    runtime.cancelPending();
+    await Promise.all([mcpReq, gitWriteReq, shellReq, gitAttrsReq, gitDiffOutputReq, subexprReq, gitStatusReq]);
+  });
 });
 
 type McpState = Awaited<ReturnType<CopilotSession["rpc"]["mcp"]["list"]>>;

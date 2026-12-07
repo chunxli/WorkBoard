@@ -190,24 +190,28 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       );
     }
 
+    const matchedSlot =
+      findWorkSessionSlotBySessionId(work, query.data.sessionId) ??
+      findWorkSessionSlotByKey(work, query.data.slotKey ?? query.data.lane);
+
+    // For relative links emitted inside a multi-session lane, check the lane's own
+    // output directory first so files like report.md / README.md resolve to that
+    // session's output rather than an identically named file in the shared Work root.
+    if (matchedSlot) {
+      const lanePrefix = `${matchedSlot.resultsRoot}/${matchedSlot.folderName}`;
+      if (!query.data.path.startsWith(`${matchedSlot.resultsRoot}/`)) {
+        try {
+          return await previewWorkFile(work.directoryPath, `${lanePrefix}/${query.data.path}`);
+        } catch (laneError) {
+          if (!isMissingFileError(laneError)) throw laneError;
+        }
+      }
+    }
+
     try {
       return await previewWorkFile(work.directoryPath, query.data.path);
     } catch (primaryError) {
       if (!isMissingFileError(primaryError)) throw primaryError;
-
-      const matchedSlot =
-        findWorkSessionSlotBySessionId(work, query.data.sessionId) ??
-        findWorkSessionSlotByKey(work, query.data.slotKey ?? query.data.lane);
-      if (matchedSlot) {
-        const lanePrefix = `${matchedSlot.resultsRoot}/${matchedSlot.folderName}`;
-        if (!query.data.path.startsWith(`${matchedSlot.resultsRoot}/`)) {
-          try {
-            return await previewWorkFile(work.directoryPath, `${lanePrefix}/${query.data.path}`);
-          } catch (laneError) {
-            if (!isMissingFileError(laneError)) throw laneError;
-          }
-        }
-      }
 
       const candidateSessionId = query.data.sessionId ?? matchedSlot?.sessionId ?? null;
       if (candidateSessionId) {

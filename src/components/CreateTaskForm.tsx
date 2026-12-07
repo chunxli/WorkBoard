@@ -3,6 +3,12 @@
 import Link from "next/link";
 import { useState } from "react";
 import { CopilotModelOptions, CopilotModelStatus, useCopilotModelCatalog } from "@/components/CopilotModelOptions";
+import {
+  adaptContextTierForModel,
+  adaptReasoningEffortForModel,
+  findCatalogModelOption,
+  REASONING_EFFORT_LEVELS,
+} from "@/lib/copilot-model-catalog";
 import { useRouter } from "next/navigation";
 import { Boxes, ChevronDown, MessageSquareText, Plus, SlidersHorizontal, Zap } from "lucide-react";
 import type { Repo } from "@/generated/prisma/client";
@@ -241,6 +247,10 @@ export default function CreateTaskForm({
                   const nextModel = event.target.value;
                   setModel(nextModel);
                   if (!nextModel || fallbackModel === nextModel) setFallbackModel("");
+                  const nextEffort = adaptReasoningEffortForModel(modelCatalog.catalog, nextModel, reasoningEffort);
+                  if (nextEffort.adjusted) setReasoningEffort(nextEffort.effort);
+                  const nextContext = adaptContextTierForModel(modelCatalog.catalog, nextModel, contextTier);
+                  if (nextContext.adjusted) setContextTier(nextContext.contextTier);
                 }}
               >
                 <option value="">Auto</option>
@@ -260,31 +270,80 @@ export default function CreateTaskForm({
               </select>
             </label>
             <CopilotModelStatus {...modelCatalog} selected={[model, fallbackModel]} />
-            <label className="text-xs font-medium text-neutral-400">
-              Context size
-              <select
-                className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
-                value={contextTier}
-                onChange={(event) => setContextTier(event.target.value as typeof contextTier)}
-              >
-                <option value="">Default</option>
-                <option value="default">default</option>
-                <option value="long_context">long_context</option>
-              </select>
-            </label>
-            <label className="text-xs font-medium text-neutral-400">
-              Think effort
-              <select
-                className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
-                value={reasoningEffort}
-                onChange={(event) => setReasoningEffort(event.target.value as typeof reasoningEffort)}
-              >
-                <option value="">Default</option>
-                {(["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const).map(
-                  (effort) => <option key={effort} value={effort}>{effort}</option>
-                )}
-              </select>
-            </label>
+            {(() => {
+              const selectedOption = findCatalogModelOption(modelCatalog.catalog, model);
+              const supportedEfforts = selectedOption?.supportedReasoningEfforts;
+              const reasoningUnsupported =
+                selectedOption?.supportsReasoningEffort === false ||
+                (supportedEfforts !== undefined && supportedEfforts.length === 0);
+              const longContextUnsupported = selectedOption?.supportsLongContext === false;
+              const effortCheck = adaptReasoningEffortForModel(modelCatalog.catalog, model, reasoningEffort);
+              const contextCheck = adaptContextTierForModel(modelCatalog.catalog, model, contextTier);
+              const compatibilityReasons = [effortCheck.reason, contextCheck.reason].filter(
+                (msg): msg is string => Boolean(msg),
+              );
+              return (
+                <>
+                  <label className="text-xs font-medium text-neutral-400">
+                    Context size
+                    <select
+                      className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
+                      value={contextTier}
+                      onChange={(event) => setContextTier(event.target.value as typeof contextTier)}
+                    >
+                      <option value="">Default</option>
+                      <option value="default">default</option>
+                      <option value="long_context" disabled={longContextUnsupported}>
+                        {longContextUnsupported ? "long_context (unsupported)" : "long_context"}
+                      </option>
+                    </select>
+                  </label>
+                  <label className="text-xs font-medium text-neutral-400">
+                    Think effort
+                    {supportedEfforts && supportedEfforts.length > 0 && (
+                      <span className="ml-1 font-normal text-neutral-500">
+                        (max: {supportedEfforts[supportedEfforts.length - 1]})
+                      </span>
+                    )}
+                    <select
+                      className="ui-input mt-1.5 w-full px-3 py-2 text-sm"
+                      value={reasoningEffort}
+                      onChange={(event) => setReasoningEffort(event.target.value as typeof reasoningEffort)}
+                    >
+                      <option value="">Default</option>
+                      {REASONING_EFFORT_LEVELS.map((effort) => {
+                        const unsupported =
+                          reasoningUnsupported ||
+                          (supportedEfforts !== undefined && !supportedEfforts.includes(effort));
+                        return (
+                          <option key={effort} value={effort} disabled={unsupported}>
+                            {unsupported ? `${effort} (unsupported)` : effort}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  {compatibilityReasons.length > 0 && (
+                    <div
+                      role="status"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-700/60 bg-amber-950/30 px-2.5 py-1.5 text-xs text-amber-200 sm:col-span-2"
+                    >
+                      <span>{compatibilityReasons.join(" ")}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (effortCheck.adjusted) setReasoningEffort(effortCheck.effort);
+                          if (contextCheck.adjusted) setContextTier(contextCheck.contextTier);
+                        }}
+                        className="rounded border border-amber-600/70 bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-800/50"
+                      >
+                        Apply compatible settings
+                      </button>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
             <label className="text-xs font-medium text-neutral-400">
               Permissions
               <select

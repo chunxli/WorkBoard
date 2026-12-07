@@ -11,6 +11,14 @@ import {
 } from "@/lib/copilot-entra";
 import { buildCopilotEnvironment } from "@/lib/copilot-runner";
 import { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
+import { adaptContextTierForModel, adaptReasoningEffortForModel } from "@/lib/copilot-model-catalog";
+import { getCachedCopilotModelCatalog } from "@/lib/copilot-models";
+import { projectSettledWorkState } from "@/lib/work-executor";
+
+function windowsPowerShellExecutable(): string {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  return path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+}
 import {
   assertCopilotSessionNotInUse,
   copilotSessionHasHistory,
@@ -485,7 +493,7 @@ async function launchTerminalResumeUnlocked(parentRunId: string): Promise<{
         escapeWindowsTerminalArg(executionPath),
         "--title",
         escapeWindowsTerminalArg(`${caseIq ? "CaseIQ" : "Work Board"} ${runId.slice(0, 8)}`),
-        escapeWindowsTerminalArg(caseIqSpec?.powerShellExecutable ?? "powershell.exe"),
+        escapeWindowsTerminalArg(caseIqSpec?.powerShellExecutable ?? windowsPowerShellExecutable()),
         "-NoLogo",
         "-NoProfile",
         ...(caseIq ? [] : ["-ExecutionPolicy", "Bypass"]),
@@ -672,19 +680,14 @@ async function finalizeTerminalRun(
     });
     if (updated.count === 0) return false;
     if (run.work) {
-      const activeRuns = await prisma.run.count({
+      await prisma.work.updateMany({
         where: {
-          workId: run.work.id,
-          id: { not: run.id },
-          status: { in: ["PENDING", "RUNNING"] },
+          id: run.work.id,
+          status: { not: "ARCHIVED" },
+          runs: { none: { id: { not: run.id }, status: { in: ["PENDING", "RUNNING"] } } },
         },
+        data: { status: "ACTIVE" },
       });
-      if (activeRuns === 0) {
-        await prisma.work.update({
-          where: { id: run.work.id },
-          data: { status: "ACTIVE" },
-        });
-      }
     }
     return true;
   });
@@ -831,8 +834,8 @@ export async function reconcileTerminalRun(
               data: { status: "FAILED", completedAt: now,
                 errorMessage: terminalLaunch.errorMessage ?? "CaseIQ native setup did not create a bound session." },
             });
-            if (run.work && run.work.status !== "ARCHIVED") {
-              await prisma.work.update({ where: { id: run.work.id }, data: { status: "ACTIVE" } });
+            if (run.work) {
+              await projectSettledWorkState(prisma, run.work.id, "ACTIVE");
             }
           }
           return;
@@ -915,28 +918,20 @@ export async function reconcileTerminalRun(
         snapshot: { ...checkpoint, ...outcome, finishedAt: now.toISOString(), gitAfterTree: sourceDiff.afterGitTree },
         finalOutput, diff: sourceDiff.diff,
       });
-      await prisma.$transaction([
-        prisma.run.update({ where: { id: run.id }, data: { ...outcome, finalOutput, finalCommit, finishedAt: now, ...usageData } }),
-        prisma.terminalLaunch.updateMany({
+      await prisma.$transaction(async (tx) => {
+        await tx.run.update({ where: { id: run.id }, data: { ...outcome, finalOutput, finalCommit, finishedAt: now, ...usageData } });
+        await tx.terminalLaunch.updateMany({
           where: { runId, syncToken: token },
           data: {
             status: outcome.status === "UNKNOWN" ? "FAILED" : "COMPLETED",
             completedAt: outcome.status === "UNKNOWN" ? null : now,
             inactiveSince, historySize: history.size, historyModifiedAt: history.modifiedAt, errorMessage: outcome.errorMessage,
           },
-        }),
-      ]);
-      if (run.work && run.work.status !== "ARCHIVED") {
-        const remainingActive = hasSessionGroup
-          ? Boolean(await prisma.run.findFirst({
-              where: { id: { not: run.id }, workId: run.work.id, status: { in: ["PENDING", "RUNNING"] } },
-              select: { id: true },
-            }))
-          : false;
-        if (!remainingActive) {
-          await prisma.work.update({ where: { id: run.work.id }, data: { status: outcome.status === "SUCCESS" ? "REVIEW" : "ACTIVE" } });
+        });
+        if (run.work) {
+          await projectSettledWorkState(tx, run.work.id, outcome.status === "SUCCESS" ? "REVIEW" : "ACTIVE");
         }
-      }
+      });
       if (outcome.status !== "UNKNOWN") await rm(launchFile, { force: true }).catch(() => {});
     }), { checkWorkAuthentication: !matchedSlot || matchedSlot.engine === "CASEIQ" });
   } catch (error) {
@@ -1043,6 +1038,9 @@ export async function launchNewWorkTerminal(
       );
       const baseCommit = await getHeadCommit(work.directoryPath).catch(() => null);
       const startedAt = new Date();
+      const terminalCatalog = getCachedCopilotModelCatalog();
+      const adaptedTerminalContext = adaptContextTierForModel(terminalCatalog, work.model, work.contextTier);
+      const adaptedTerminalEffort = adaptReasoningEffortForModel(terminalCatalog, work.model, work.reasoningEffort);
       const copilotArgs = caseIqOptions ? [] : buildNewTerminalSessionArgs({
         sessionId,
         workName: work.name,
@@ -1050,8 +1048,8 @@ export async function launchNewWorkTerminal(
         promptFileName: work.promptFileName,
         agent: work.agent,
         model: work.model,
-        contextTier: caseIqOptions ? null : work.contextTier,
-        reasoningEffort: caseIqOptions ? null : work.reasoningEffort,
+        contextTier: caseIqOptions ? null : (adaptedTerminalContext.contextTier || null),
+        reasoningEffort: caseIqOptions ? null : (adaptedTerminalEffort.effort || null),
         permissionMode: work.permissionMode,
       });
       const command = caseIqOptions ? "CaseIQ (native Terminal)" : describeTerminalCommand(copilotArgs);
@@ -1178,7 +1176,7 @@ export async function launchNewWorkTerminal(
             escapeWindowsTerminalArg(work.directoryPath),
             "--title",
             escapeWindowsTerminalArg(`Work Board ${runId.slice(0, 8)}`),
-            "powershell.exe",
+            escapeWindowsTerminalArg(caseIqSpec?.powerShellExecutable ?? windowsPowerShellExecutable()),
             "-NoLogo",
             "-NoProfile",
             ...(caseIqOptions ? [] : ["-ExecutionPolicy", "Bypass"]),

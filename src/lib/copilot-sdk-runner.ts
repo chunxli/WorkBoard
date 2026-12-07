@@ -14,11 +14,14 @@ import {
   extractFinalCopilotOutput,
   getRunLogPath,
   isModelUnavailableError,
+  isUnsupportedContextTierError,
+  isUnsupportedReasoningEffortError,
   releaseRunEmitter,
   type RunOutputFormat,
   type RunPermissionMode,
   type CopilotRunEvent,
 } from "@/lib/copilot-runner";
+import { stepDownReasoningEffort } from "@/lib/copilot-model-catalog";
 import {
   getManagedSessionController,
   ManagedSessionController,
@@ -105,18 +108,29 @@ export function createManagedRuntimeConnection(
     : undefined;
 }
 
+const SDK_REASONING_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+function sanitizeSdkReasoningEffort(
+  value: string | null | undefined,
+): SessionConfig["reasoningEffort"] | undefined {
+  const normalized = value?.trim();
+  if (!normalized || !SDK_REASONING_EFFORTS.has(normalized)) return undefined;
+  return normalized as SessionConfig["reasoningEffort"];
+}
+
 export function buildManagedSessionConfig(
   runtime: ManagedRunOptions["runtime"],
   options: Pick<ManagedRunOptions, "workPath" | "model" | "agent" | "contextTier" | "reasoningEffort" | "permissionMode">,
   skillDirectories?: string[],
 ): ResumeSessionConfig {
+  const reasoningEffort = sanitizeSdkReasoningEffort(options.reasoningEffort);
   return {
     workingDirectory: options.workPath,
     model: options.model ?? undefined,
     ...(skillDirectories !== undefined ? { skillDirectories } : {}),
     ...(runtime === "cli" ? { agent: options.agent ?? undefined, enableConfigDiscovery: true } : {}),
     contextTier: options.contextTier === "long_context" ? "long_context" : "default",
-    reasoningEffort: options.reasoningEffort as SessionConfig["reasoningEffort"],
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     streaming: true,
     ...(runtime === "sdk" || options.permissionMode === "full" ? { onPermissionRequest: approveAll } : {}),
   } satisfies ResumeSessionConfig;
@@ -251,8 +265,17 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
     emitter.emit("event", { type: "line", data: line } satisfies CopilotRunEvent);
   };
 
+  let activeContextTier: string | null = options.contextTier ?? null;
+  let activeReasoningEffort: string | null = options.reasoningEffort ?? null;
+  let effortRetryCount = 0;
+  let contextTierDropped = false;
+
   const makeSessionConfig = (model: string | null): ResumeSessionConfig => ({
-    ...buildManagedSessionConfig(options.runtime, { ...options, model }, skillDirectories),
+    ...buildManagedSessionConfig(
+      options.runtime,
+      { ...options, model, contextTier: activeContextTier, reasoningEffort: activeReasoningEffort },
+      skillDirectories,
+    ),
     onPermissionRequest: runtime.onPermissionRequest,
     onUserInputRequest: runtime.onUserInputRequest,
     onElicitationRequest: runtime.onElicitationRequest,
@@ -314,7 +337,52 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
     skillDirectories = await readCopilotSkillDirectories(environment);
     await client.start();
     options.onSpawn?.({ pid: null, command, model: currentModel });
-    await connectSession(options.resumeSession === true, currentModel);
+    const openWithCapabilityRetry = async (initialResume: boolean) => {
+      for (;;) {
+        try {
+          await connectSession(initialResume, currentModel);
+          return;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (effortRetryCount < 4 && activeReasoningEffort && isUnsupportedReasoningEffortError(message)) {
+            effortRetryCount++;
+            const previous = activeReasoningEffort;
+            activeReasoningEffort = stepDownReasoningEffort(previous);
+            const notice = activeReasoningEffort
+              ? `[CodeBoard] Reasoning effort "${previous}" is not supported by "${currentModel ?? "default"}"; retrying with "${activeReasoningEffort}".`
+              : `[CodeBoard] Reasoning effort "${previous}" is not supported by "${currentModel ?? "default"}"; retrying with model default effort.`;
+            appendEvent({ type: "workboard.notice", data: { message: notice } });
+            continue;
+          }
+          if (!contextTierDropped && activeContextTier === "long_context" && isUnsupportedContextTierError(message)) {
+            contextTierDropped = true;
+            activeContextTier = null;
+            const notice = `[CodeBoard] Context tier "long_context" is not supported by "${currentModel ?? "default"}"; retrying with default context.`;
+            appendEvent({ type: "workboard.notice", data: { message: notice } });
+            continue;
+          }
+          if (
+            !fallbackAttempted &&
+            options.fallbackModel &&
+            options.fallbackModel !== currentModel &&
+            isModelUnavailableError(message)
+          ) {
+            fallbackAttempted = true;
+            currentModel = options.fallbackModel;
+            activeReasoningEffort = options.reasoningEffort ?? null;
+            activeContextTier = options.contextTier ?? null;
+            effortRetryCount = 0;
+            contextTierDropped = false;
+            const notice = `[CodeBoard] Model "${options.model}" is unavailable; retrying with fallback "${currentModel}".`;
+            appendEvent({ type: "workboard.notice", data: { message: notice } });
+            continue;
+          }
+          throw error;
+        }
+      }
+    };
+
+    await openWithCapabilityRetry(options.resumeSession === true);
     const baseline = await readCopilotSessionInsights(options.sessionId).catch(() => null);
     sessionEventCursor = baseline?.eventCount ?? 0;
     if (timeoutMs !== null) {
@@ -333,30 +401,56 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
       await controller!.waitForIdle();
     };
 
-    try {
-      if (cancelledRuns.has(options.runId)) {
-        await controller!.abort();
-      } else {
-        await sendAndWait(options.prompt || "Please review the attached files.", options.attachments);
+    for (;;) {
+      try {
+        if (cancelledRuns.has(options.runId)) {
+          await controller!.abort();
+        } else {
+          await sendAndWait(options.prompt || "Please review the attached files.", options.attachments);
+        }
+        break;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (effortRetryCount < 4 && activeReasoningEffort && isUnsupportedReasoningEffortError(message)) {
+          effortRetryCount++;
+          const previous = activeReasoningEffort;
+          activeReasoningEffort = stepDownReasoningEffort(previous);
+          await closeSessionBinding();
+          const notice = activeReasoningEffort
+            ? `[CodeBoard] Reasoning effort "${previous}" is not supported by "${currentModel ?? "default"}"; retrying with "${activeReasoningEffort}".`
+            : `[CodeBoard] Reasoning effort "${previous}" is not supported by "${currentModel ?? "default"}"; retrying with model default effort.`;
+          appendEvent({ type: "workboard.notice", data: { message: notice } });
+          await openWithCapabilityRetry(true);
+          continue;
+        }
+        if (!contextTierDropped && activeContextTier === "long_context" && isUnsupportedContextTierError(message)) {
+          contextTierDropped = true;
+          activeContextTier = null;
+          await closeSessionBinding();
+          const notice = `[CodeBoard] Context tier "long_context" is not supported by "${currentModel ?? "default"}"; retrying with default context.`;
+          appendEvent({ type: "workboard.notice", data: { message: notice } });
+          await openWithCapabilityRetry(true);
+          continue;
+        }
+        const fallbackModel =
+          !fallbackAttempted &&
+          options.fallbackModel &&
+          options.fallbackModel !== currentModel &&
+          isModelUnavailableError(message)
+            ? options.fallbackModel
+            : null;
+        if (!fallbackModel) throw error;
+        fallbackAttempted = true;
+        currentModel = fallbackModel;
+        activeReasoningEffort = options.reasoningEffort ?? null;
+        activeContextTier = options.contextTier ?? null;
+        effortRetryCount = 0;
+        contextTierDropped = false;
+        await closeSessionBinding();
+        const notice = `[CodeBoard] Model "${options.model}" is unavailable; retrying with fallback "${fallbackModel}".`;
+        appendEvent({ type: "workboard.notice", data: { message: notice } });
+        await openWithCapabilityRetry(true);
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const fallbackModel =
-        options.runtime === "cli" &&
-        !fallbackAttempted &&
-        options.fallbackModel &&
-        options.fallbackModel !== currentModel &&
-        isModelUnavailableError(message)
-          ? options.fallbackModel
-          : null;
-      if (!fallbackModel) throw error;
-      fallbackAttempted = true;
-      currentModel = fallbackModel;
-      await closeSessionBinding();
-      const notice = `[CodeBoard] Model "${options.model}" is unavailable; retrying with fallback "${fallbackModel}".`;
-      appendEvent({ type: "workboard.notice", data: { message: notice } });
-      await connectSession(true, fallbackModel);
-      await sendAndWait(options.prompt || "Please review the attached files.", options.attachments);
     }
 
     while (!timedOut && !cancelledRuns.has(options.runId)) {
@@ -366,9 +460,11 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
       const missing =
         !completion?.taskComplete &&
         completion?.rootFinalOutput === null;
+      const incompleteTail = Boolean(insights?.incompleteTail);
       const incomplete =
         options.runtime === "cli" &&
         (!insights ||
+          incompleteTail ||
           Boolean(
             missing ||
             completion?.openSubagents.length ||
@@ -380,7 +476,9 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
       if (incomplete && continuationCount < MAX_INCOMPLETE_CONTINUATIONS) {
         sessionEventCursor = insights?.eventCount ?? sessionEventCursor;
         continuationCount += 1;
-        const reason = completion?.openSubagents.length
+        const reason = incompleteTail
+          ? "the session history ended with an incomplete record"
+          : completion?.openSubagents.length
           ? `${completion.openSubagents.length} background sub-agent(s) remained active`
           : completion?.openTools.length
             ? `${completion.openTools.length} tool call(s) remained active`
@@ -397,7 +495,9 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
       if (incomplete) {
         incompleteReason = !insights
           ? `Copilot session completion evidence remained unavailable after ${continuationCount} automatic continuation attempt(s).`
-          : completion?.openSubagents.length
+          : incompleteTail
+            ? `Copilot session history ended with an incomplete record after ${continuationCount} automatic continuation attempt(s).`
+            : completion?.openSubagents.length
             ? `Copilot exited with ${completion.openSubagents.length} unfinished background sub-agent(s) after ${continuationCount} automatic continuation attempt(s).`
             : completion?.openTools.length
               ? `Copilot exited with ${completion.openTools.length} unfinished tool call(s) after ${continuationCount} automatic continuation attempt(s).`
@@ -430,7 +530,7 @@ async function startManagedRun(options: ManagedRunOptions): Promise<ManagedRunRe
     completedResult = result;
     return result;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactSensitiveToolOutput(error instanceof Error ? error.message : String(error));
     await pendingWrites;
     await appendFile(options.stderrLogPath, `${message}\n`).catch(() => {});
     const cancelled = cancelledRuns.has(options.runId);

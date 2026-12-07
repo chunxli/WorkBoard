@@ -3,7 +3,7 @@ import { readdir, access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
-import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
+import { isDisallowedUncPath, isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 import { getSessionUserId } from "@/lib/session";
 
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
@@ -57,7 +57,13 @@ export async function GET(req: NextRequest) {
     );
   }
   const roots = await listRoots();
-  const current = requested ? path.resolve(/* turbopackIgnore: true */ requested) : os.homedir();
+  const current = requested ? path.resolve(/* turbopackIgnore: true */ stripWin32DevicePrefix(requested)) : os.homedir();
+  if (requested && isDisallowedUncPath(current)) {
+    return NextResponse.json(
+      { error: "UNC network paths are disabled by default" },
+      { status: 400, headers },
+    );
+  }
   if (isProtectedHostSecretPath(current)) {
     return NextResponse.json(
       { error: "Protected host secret directory cannot be browsed", current, roots },

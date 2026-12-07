@@ -30,15 +30,16 @@ beforeEach(async () => {
   vi.stubEnv("WORKBOARD_CASEIQ_COMMIT", "b".repeat(40));
   vi.stubEnv("WORKBOARD_CASEIQ_CLI_VERSION", "1.0.105");
   mocks.execute.mockImplementation(async (executable: string, args: string[]) => {
+    const base = path.basename(executable).toLowerCase();
     let stdout: string;
-    if (executable === "where.exe") stdout = `${process.execPath}\r\n`;
-    else if (executable === "git" && args.includes("ls-tree")) stdout = "support-packs/platform/pack.yaml\0";
-    else if (executable === "git" && args.includes("rev-parse")) stdout = revision;
-    else if (executable === "git" && args.includes("branch")) stdout = branch;
-    else if (executable === "git" && args.includes("status")) stdout = dirty;
+    if (base === "where.exe") stdout = `${process.execPath}\r\n`;
+    else if ((base === "git" || base === "git.exe") && args.includes("ls-tree")) stdout = "support-packs/platform/pack.yaml\0";
+    else if ((base === "git" || base === "git.exe") && args.includes("rev-parse")) stdout = revision;
+    else if ((base === "git" || base === "git.exe") && args.includes("branch")) stdout = branch;
+    else if ((base === "git" || base === "git.exe") && args.includes("status")) stdout = dirty;
     else if (executable === process.execPath && args.includes("--version")) stdout = "GitHub Copilot CLI 2.0.0.";
     else if (executable === process.execPath && args.includes("--help")) stdout = help;
-    else throw new Error("Unexpected installation probe.");
+    else throw new Error(`Unexpected installation probe: ${executable}`);
     return { stdout, stderr: "" };
   });
 });

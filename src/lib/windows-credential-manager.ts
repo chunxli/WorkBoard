@@ -561,6 +561,7 @@ const globalCredState = globalThis as typeof globalThis & {
   workboardCredCachedMetrics?: { expiresAt: number; value: RawCredentialMetrics } | null;
   workboardCredInflightOp?: Promise<RawCredentialMetrics> | null;
   workboardCredLastAutoCleanup?: CaseIqCredentialManagerAutoCleanup | null;
+  workboardCredLastForceTrimFailureAt?: string | null;
   workboardCredMaintenanceTimer?: NodeJS.Timeout;
 };
 
@@ -568,6 +569,7 @@ export function clearCredentialManagerCacheForTests() {
   globalCredState.workboardCredCachedMetrics = null;
   globalCredState.workboardCredInflightOp = null;
   globalCredState.workboardCredLastAutoCleanup = null;
+  globalCredState.workboardCredLastForceTrimFailureAt = null;
 }
 
 async function runWindowsCredentialStore(
@@ -623,28 +625,50 @@ async function executeSerializedStoreOp(
   return current;
 }
 
+function isCredentialMetricsCacheValid(
+  cached: { value: RawCredentialMetrics; expiresAt: number } | null | undefined,
+): cached is { value: RawCredentialMetrics; expiresAt: number } {
+  if (!cached || cached.expiresAt <= Date.now()) return false;
+  const overWatermark =
+    cached.value.totalCount >= CREDENTIAL_AUTO_TRIM_COUNT ||
+    cached.value.totalBytes >= CREDENTIAL_AUTO_TRIM_BYTES;
+  // Honor TTL even above watermark when there are zero reclaimable Copilot entries left,
+  // so non-Copilot credentials do not trigger endless PowerShell/csc.exe invocations.
+  return !overWatermark || cached.value.reclaimableCopilotCount === 0;
+}
+
 async function readOrAutoManageCredentialMetrics(options: {
   forceRefresh?: boolean;
   autoManage?: boolean;
   forceWatermarkTrim?: boolean;
+  failureTimestamp?: string | null;
 } = {}): Promise<RawCredentialMetrics | null> {
   if (process.platform !== "win32" || process.env.NODE_ENV === "test") return null;
-  const { forceRefresh = false, autoManage = true, forceWatermarkTrim = false } = options;
-  const cached = globalCredState.workboardCredCachedMetrics;
-  if (
-    !forceRefresh &&
-    !forceWatermarkTrim &&
-    cached &&
-    cached.expiresAt > Date.now() &&
-    cached.value.totalCount < CREDENTIAL_AUTO_TRIM_COUNT &&
-    cached.value.totalBytes < CREDENTIAL_AUTO_TRIM_BYTES
-  ) {
-    return cached.value;
+  const { forceRefresh = false, autoManage = true, forceWatermarkTrim = false, failureTimestamp = null } = options;
+  const alreadyTrimmedThisFailure = Boolean(
+    forceWatermarkTrim &&
+      failureTimestamp &&
+      globalCredState.workboardCredLastForceTrimFailureAt === failureTimestamp,
+  );
+  const effectiveForceTrim = forceWatermarkTrim && !alreadyTrimmedThisFailure;
+
+  if (!forceRefresh && isCredentialMetricsCacheValid(globalCredState.workboardCredCachedMetrics)) {
+    const hasReclaimable = (globalCredState.workboardCredCachedMetrics.value.reclaimableCopilotCount ?? 0) > 0;
+    if (!effectiveForceTrim || !hasReclaimable) {
+      return globalCredState.workboardCredCachedMetrics.value;
+    }
+  }
+  // Coalesce concurrent non-forced reads onto any in-flight store op instead of queuing N back-to-back runs.
+  if (!forceRefresh && globalCredState.workboardCredInflightOp) {
+    return globalCredState.workboardCredInflightOp;
+  }
+  if (effectiveForceTrim && failureTimestamp) {
+    globalCredState.workboardCredLastForceTrimFailureAt = failureTimestamp;
   }
   return executeSerializedStoreOp(
     autoManage ? "auto" : "inspect",
     CREDENTIAL_STALE_MAX_AGE_DAYS,
-    forceWatermarkTrim,
+    effectiveForceTrim,
   );
 }
 
@@ -719,6 +743,7 @@ export async function inspectWindowsCredentialManager(options: {
           forceRefresh: options.forceRefresh,
           autoManage: options.autoManage ?? true,
           forceWatermarkTrim: hasUnresolvedFailure,
+          failureTimestamp: rawFailureAt,
         }).catch(() => null);
 
   if (!metrics && !rawFailureAt) return null;

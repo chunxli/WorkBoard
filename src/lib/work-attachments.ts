@@ -6,6 +6,7 @@ import {
   MAX_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENT_BYTES, MAX_MESSAGE_ATTACHMENTS,
   workAttachmentsSchema, type WorkAttachment,
 } from "./work-attachment-types";
+import { ensurePrivateBoardDirectoryAcl } from "@/lib/workboard-acl";
 
 export class WorkAttachmentError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -52,6 +53,9 @@ async function batchDirectory(work: AttachmentWork, requestId: string, create = 
     const relative = path.relative(root, await realpath(current));
     if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       throw new WorkAttachmentError("Attachment path is outside this Work.", 403);
+    }
+    if (create && segment === ".workboard") {
+      await ensurePrivateBoardDirectoryAcl(current);
     }
   }
   return current;

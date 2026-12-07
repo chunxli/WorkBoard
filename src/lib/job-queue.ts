@@ -83,7 +83,12 @@ export class JobQueue {
 // Singleton across Next.js dev-mode hot reloads.
 const globalForQueue = globalThis as unknown as { copilotJobQueue?: JobQueue };
 
+function parseRunConcurrency(raw: string | undefined): number {
+  const parsed = Number.parseInt((raw ?? "").trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 5;
+}
+
 export const jobQueue =
-  globalForQueue.copilotJobQueue ?? new JobQueue(Number(process.env.RUN_CONCURRENCY ?? 5));
+  globalForQueue.copilotJobQueue ?? new JobQueue(parseRunConcurrency(process.env.RUN_CONCURRENCY));
 
 globalForQueue.copilotJobQueue = jobQueue;

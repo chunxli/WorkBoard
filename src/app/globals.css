@@ -1118,7 +1118,8 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
   .work-paired-jumps { display: flex; }
 
   .work-paired-grid[data-paired-view="both"] {
-    grid-template-rows: repeat(2, minmax(clamp(16rem, 42dvh, 23rem), 1fr));
+    grid-template-rows: none;
+    grid-auto-rows: minmax(clamp(16rem, 42dvh, 23rem), 1fr);
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
@@ -1149,7 +1150,8 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
   }
 
   .work-detail-layout-paired .work-paired-grid[data-paired-view="both"] {
-    grid-template-rows: repeat(2, minmax(var(--work-paired-reader-height), 1fr));
+    grid-template-rows: none;
+    grid-auto-rows: minmax(var(--work-paired-reader-height), 1fr);
   }
 
   .work-detail-layout-paired .work-paired-conversation > .work-paired-composer {
@@ -1620,10 +1622,13 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-file-scopes {
-  display: grid;
+  display: flex;
   flex-shrink: 0;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 0.1875rem;
+  overflow-x: auto;
+  scrollbar-width: thin;
   border: 1px solid var(--toolbar-border);
   border-radius: 0.5rem;
   padding: 0.1875rem;
@@ -1631,11 +1636,12 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-file-scope {
-  min-width: 0;
-  min-height: 2rem;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 1.875rem;
   border: 1px solid transparent;
   border-radius: 0.3125rem;
-  padding: 0.1875rem;
+  padding: 0.1875rem 0.5rem;
   color: var(--neutral-300);
   font-size: 0.6875rem;
   font-weight: 600;
@@ -1836,14 +1842,17 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
     column-gap: 0.625rem;
   }
 
-  .work-workspace-grid[data-left-collapsed="true"] {
+  .work-workspace-grid[data-left-collapsed="true"],
+  :root[data-work-left-collapsed="true"] .work-workspace-grid {
     grid-template-areas: "panels";
     grid-template-columns: minmax(0, 1fr);
     column-gap: 0;
   }
 
   .work-workspace-grid[data-left-collapsed="true"] > .work-conversation-sidebar,
-  .work-workspace-grid[data-left-collapsed="true"] > .work-pane-divider-left {
+  .work-workspace-grid[data-left-collapsed="true"] > .work-pane-divider-left,
+  :root[data-work-left-collapsed="true"] .work-workspace-grid > .work-conversation-sidebar,
+  :root[data-work-left-collapsed="true"] .work-workspace-grid > .work-pane-divider-left {
     display: none;
   }
 
@@ -1887,26 +1896,31 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
       var(--work-pane-divider-width) var(--work-files-width, 15rem);
   }
 
-  .work-workspace-grid.has-files[data-left-collapsed="true"]:not([data-right-collapsed="true"]) {
+  .work-workspace-grid.has-files[data-left-collapsed="true"]:not([data-right-collapsed="true"]),
+  :root[data-work-left-collapsed="true"]:not([data-work-right-collapsed="true"]) .work-workspace-grid.has-files {
     grid-template-areas: "panels right-divider files";
     grid-template-columns: minmax(0, 1fr) var(--work-pane-divider-width) var(--work-files-width, 15rem);
     column-gap: 0.625rem;
   }
 
-  .work-workspace-grid.has-files[data-right-collapsed="true"]:not([data-left-collapsed="true"]) {
+  .work-workspace-grid.has-files[data-right-collapsed="true"]:not([data-left-collapsed="true"]),
+  :root[data-work-right-collapsed="true"]:not([data-work-left-collapsed="true"]) .work-workspace-grid.has-files {
     grid-template-areas: "tabs left-divider panels";
     grid-template-columns: var(--work-sidebar-width, 8rem) var(--work-pane-divider-width) minmax(0, 1fr);
     column-gap: 0.625rem;
   }
 
-  .work-workspace-grid.has-files[data-left-collapsed="true"][data-right-collapsed="true"] {
+  .work-workspace-grid.has-files[data-left-collapsed="true"][data-right-collapsed="true"],
+  :root[data-work-left-collapsed="true"][data-work-right-collapsed="true"] .work-workspace-grid.has-files {
     grid-template-areas: "panels";
     grid-template-columns: minmax(0, 1fr);
     column-gap: 0;
   }
 
   .work-workspace-grid.has-files[data-right-collapsed="true"] > .work-files-panel,
-  .work-workspace-grid.has-files[data-right-collapsed="true"] > .work-pane-divider-right {
+  .work-workspace-grid.has-files[data-right-collapsed="true"] > .work-pane-divider-right,
+  :root[data-work-right-collapsed="true"] .work-workspace-grid.has-files > .work-files-panel,
+  :root[data-work-right-collapsed="true"] .work-workspace-grid.has-files > .work-pane-divider-right {
     display: none;
   }
 

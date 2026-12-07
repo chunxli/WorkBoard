@@ -20,54 +20,122 @@ export async function GET(
   });
   if (!run) return new Response("Not found", { status: 404 });
 
+  let cleanupRef: (() => void) | null = null;
   const stream = new ReadableStream({
     start(controller) {
       const encoder = new TextEncoder();
       let emitter = getRunEmitter(id);
       let listener: ((event: CopilotRunEvent) => void) | null = null;
       let closed = false;
+      let pollInFlight = false;
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
+      let waitForEmitter: ReturnType<typeof setInterval> | null = null;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        _req.signal.removeEventListener("abort", cleanup);
+        if (emitter && listener) {
+          emitter.off("event", listener);
+        }
+        emitter = undefined;
+        listener = null;
+        if (heartbeat !== null) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        if (waitForEmitter !== null) {
+          clearInterval(waitForEmitter);
+          waitForEmitter = null;
+        }
+      };
+      cleanupRef = cleanup;
+
+      const safeEnqueue = (chunk: Uint8Array): boolean => {
+        if (closed) return false;
+        try {
+          controller.enqueue(chunk);
+          return true;
+        } catch {
+          cleanup();
+          return false;
+        }
+      };
+
+      const safeClose = () => {
+        try {
+          controller.close();
+        } catch {
+          // Stream may already be closed or cancelled.
+        }
+      };
+
       const send = (event: CopilotRunEvent) => {
         if (closed) return;
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        if (!safeEnqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`))) return;
         if (event.type === "exit" || event.type === "error") {
-          closed = true;
-          clearInterval(heartbeat);
-          clearInterval(waitForEmitter);
-          if (emitter && listener) emitter.off("event", listener);
-          controller.close();
+          cleanup();
+          safeClose();
         }
       };
 
       const subscribe = () => {
         const candidate = getRunEmitter(id);
-        if (!candidate || candidate === emitter && listener) return;
+        if (!candidate) {
+          if (emitter && listener) emitter.off("event", listener);
+          emitter = undefined;
+          listener = null;
+          return;
+        }
+        if (candidate === emitter && listener) return;
         if (emitter && listener) emitter.off("event", listener);
         emitter = candidate;
         listener = (event: CopilotRunEvent) => send(event);
         emitter.on("event", listener);
+        // Notify clients once attached to the live emitter so they can run a final catch-up sync
+        // covering any output emitted between PENDING->RUNNING startup and emitter subscription.
+        safeEnqueue(encoder.encode(`event: attached\ndata: {}\n\n`));
       };
+
+      if (_req.signal.aborted) {
+        cleanup();
+        safeClose();
+        return;
+      }
+      _req.signal.addEventListener("abort", cleanup);
 
       // SSE comment lines (ignored by EventSource) keep the connection from going idle and
       // being silently dropped by any intermediary (or the browser) between real output bursts —
       // Copilot CLI can go quiet for a while mid-run while it's "thinking" between tool calls.
-      const heartbeat = setInterval(() => {
-        if (!closed) controller.enqueue(encoder.encode(`: ping\n\n`));
+      heartbeat = setInterval(() => {
+        safeEnqueue(encoder.encode(`: ping\n\n`));
       }, 15000);
 
       subscribe();
-      const waitForEmitter = setInterval(async () => {
-        if (closed) return;
+      waitForEmitter = setInterval(() => {
+        if (closed || pollInFlight) return;
         subscribe();
         if (emitter) return;
-        const current = await prisma.run.findUnique({ where: { id }, select: { status: true } });
-        if (current && current.status !== "PENDING" && current.status !== "RUNNING") {
-          send({
-            type: "exit",
-            code: null,
-            timedOut: current.status === "TIMED_OUT",
-            cancelled: current.status === "CANCELLED",
+        pollInFlight = true;
+        void prisma.run
+          .findUnique({ where: { id }, select: { status: true } })
+          .then((current) => {
+            if (closed) return;
+            if (current && current.status !== "PENDING" && current.status !== "RUNNING") {
+              send({
+                type: "exit",
+                code: null,
+                timedOut: current.status === "TIMED_OUT",
+                cancelled: current.status === "CANCELLED",
+              });
+            }
+          })
+          .catch(() => {
+            // Ignore transient DB poll errors; next tick retries.
+          })
+          .finally(() => {
+            pollInFlight = false;
           });
-        }
       }, 750);
 
       if (run.status !== "PENDING" && run.status !== "RUNNING" && !emitter) {
@@ -78,14 +146,9 @@ export async function GET(
           cancelled: run.status === "CANCELLED",
         });
       }
-
-      const cleanup = () => {
-        closed = true;
-        if (emitter && listener) emitter.off("event", listener);
-        clearInterval(heartbeat);
-        clearInterval(waitForEmitter);
-      };
-      _req.signal.addEventListener("abort", cleanup);
+    },
+    cancel() {
+      cleanupRef?.();
     },
   });
 

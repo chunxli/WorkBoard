@@ -603,8 +603,13 @@ function mergeSkills(rawSkills: readonly DiscoveredRawSkill[]): AvailableSkillIt
 
 function mergeMcpServers(entries: readonly ParsedMcpServerEntry[]): AvailableMcpItem[] {
   const byKey = new Map<string, AvailableMcpItem>();
+  const usedIds = new Map<string, number>();
   for (const entry of entries) {
-    const mergeKey = `${entry.name.toLowerCase()}::${entry.transport}::${entry.targetSummary}::${entry.enabled}`;
+    const approvalKey = entry.caseIqApproval
+      ? `${entry.caseIqApproval.mode}:${entry.caseIqApproval.approvedToolCount}`
+      : "none";
+    const toolsKey = [...entry.tools].sort().join(",");
+    const mergeKey = `${entry.name.toLowerCase()}::${entry.transport}::${entry.targetSummary}::${entry.enabled}::${approvalKey}::${toolsKey}`;
     const existing = byKey.get(mergeKey);
     if (existing) {
       if (!existing.scopes.includes(entry.scope)) {
@@ -618,8 +623,11 @@ function mergeMcpServers(entries: readonly ParsedMcpServerEntry[]): AvailableMcp
       }
       continue;
     }
+    const baseId = `${entry.scope}:${entry.name}`;
+    const duplicateCount = usedIds.get(baseId) ?? 0;
+    usedIds.set(baseId, duplicateCount + 1);
     byKey.set(mergeKey, {
-      id: `${entry.scope}:${entry.name}`,
+      id: duplicateCount === 0 ? baseId : `${baseId}:${duplicateCount}`,
       name: entry.name,
       transport: entry.transport,
       transportLabel: entry.transportLabel,
@@ -661,32 +669,49 @@ export async function inspectWorkCapabilities(
   const activeEngine = sessionSlots
     ? null
     : latestRun?.engine ?? input.defaultEngine;
-  const activeScopes: WorkCapabilitiesResponse["activeScopes"] = sessionSlots
-    ? sessionSlots.map((slot) => ({
-        scope: slot.engine === "CASEIQ" ? ("CASEIQ" as const) : ("COPILOT" as const),
-        label: slot.label,
-        sessionId: slot.sessionId,
-      }))
-    : activeEngine === "CASEIQ"
-      ? [
-          {
-            scope: "CASEIQ",
-            label: "CaseIQ",
-            sessionId:
-              input.runs.find(
-                (run) =>
-                  (run.engine === "CASEIQ" || run.providerId === "caseiq") &&
-                  Boolean(run.copilotSessionId),
-              )?.copilotSessionId ?? null,
-          },
-        ]
-      : [
-          {
-            scope: "COPILOT",
-            label: activeEngine === "SDK" ? "Copilot SDK" : "Copilot CLI",
-            sessionId: latestRun?.copilotSessionId ?? null,
-          },
-        ];
+  const activeScopes: WorkCapabilitiesResponse["activeScopes"] = (() => {
+    if (sessionSlots) {
+      const cliSlots = sessionSlots.filter((slot) => slot.engine !== "CASEIQ");
+      const caseIqSlots = sessionSlots.filter((slot) => slot.engine === "CASEIQ");
+      const scopes: WorkCapabilitiesResponse["activeScopes"] = [];
+      if (cliSlots.length > 0) {
+        scopes.push({
+          scope: "COPILOT",
+          label: cliSlots.length === 1 ? cliSlots[0].label : `Copilot CLI (${cliSlots.length})`,
+          sessionId: cliSlots[0].sessionId,
+        });
+      }
+      if (caseIqSlots.length > 0) {
+        scopes.push({
+          scope: "CASEIQ",
+          label: caseIqSlots.length === 1 ? caseIqSlots[0].label : `CaseIQ (${caseIqSlots.length})`,
+          sessionId: caseIqSlots[0].sessionId,
+        });
+      }
+      return scopes;
+    }
+    if (activeEngine === "CASEIQ") {
+      return [
+        {
+          scope: "CASEIQ",
+          label: "CaseIQ",
+          sessionId:
+            input.runs.find(
+              (run) =>
+                (run.engine === "CASEIQ" || run.providerId === "caseiq") &&
+                Boolean(run.copilotSessionId),
+            )?.copilotSessionId ?? null,
+        },
+      ];
+    }
+    return [
+      {
+        scope: "COPILOT",
+        label: activeEngine === "SDK" ? "Copilot SDK" : "Copilot CLI",
+        sessionId: latestRun?.copilotSessionId ?? null,
+      },
+    ];
+  })();
 
   if (input.workHostname && input.workHostname !== localHost) {
     return {
@@ -859,10 +884,19 @@ export async function inspectWorkCapabilities(
       }
     }
 
-    const caseIqSessionId =
-      activeScopes.find((item) => item.scope === "CASEIQ")?.sessionId ??
-      sessionSlots?.find((slot) => slot.engine === "CASEIQ")?.sessionId ??
-      null;
+    const caseIqSessionIds = Array.from(
+      new Set(
+        [
+          ...(sessionSlots
+            ?.filter((slot) => slot.engine === "CASEIQ")
+            .map((slot) => slot.sessionId) ?? []),
+          ...activeScopes
+            .filter((item) => item.scope === "CASEIQ")
+            .map((item) => item.sessionId),
+        ].filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const caseIqSessionId = caseIqSessionIds[0] ?? null;
 
     let caseIqRoot: string | null = null;
     if (options.caseIqRoot !== undefined) {
@@ -879,38 +913,41 @@ export async function inspectWorkCapabilities(
       }
     }
 
-    let bindingPacks: string[] = [];
-    let boundHome: string | null = null;
-    if (caseIqSessionId) {
+    const bindingPackSet = new Set<string>();
+    const boundHomesBySession = new Map<string, string>();
+    const configsBySession = new Map<string, CaseIqMcpConfiguration>();
+    let bindingInspectFailed = false;
+    for (const sid of caseIqSessionIds) {
       try {
-        const binding = readNativeSessionBindingSync(caseIqSessionId);
+        const binding = readNativeSessionBindingSync(sid);
         if (binding && binding.userId === input.userId && binding.workId === input.workId) {
-          bindingPacks = binding.packs;
+          for (const pack of binding.packs) bindingPackSet.add(pack);
           const home = nativeSessionBindingHome(binding);
           if (
             home &&
-            pathIsWithin(path.join(getCaseIqStateRoot(), "native", caseIqSessionId), home)
+            pathIsWithin(path.join(getCaseIqStateRoot(), "native", sid), home)
           ) {
-            boundHome = home;
+            boundHomesBySession.set(sid, home);
           }
         }
       } catch {
-        warnings.push("CaseIQ session binding metadata could not be inspected.");
+        bindingInspectFailed = true;
       }
-    }
-
-    let caseIqConfig: CaseIqMcpConfiguration | null = null;
-    if (caseIqSessionId) {
       try {
-        caseIqConfig = await readCaseIqMcpConfiguration(
-          input.userId,
-          input.workId,
-          caseIqSessionId,
-        );
+        const cfg = await readCaseIqMcpConfiguration(input.userId, input.workId, sid);
+        if (cfg) configsBySession.set(sid, cfg);
       } catch {
-        caseIqConfig = null;
+        // Optional per-session MCP configuration.
       }
     }
+    if (bindingInspectFailed) {
+      warnings.push("CaseIQ session binding metadata could not be inspected.");
+    }
+    const bindingPacks = [...bindingPackSet];
+    const caseIqConfig: CaseIqMcpConfiguration | null =
+      (caseIqSessionId ? configsBySession.get(caseIqSessionId) : null) ??
+      configsBySession.values().next().value ??
+      null;
 
     const loadedPacks =
       bindingPacks.length === 0
@@ -949,24 +986,42 @@ export async function inspectWorkCapabilities(
       }
     }
 
-    const caseIqMcpMap = new Map<string, ParsedMcpServerEntry>();
-    if (boundHome) {
+    const caseIqSessionEntries: ParsedMcpServerEntry[] = [];
+    const configuredCaseIqServers = new Set<string>();
+    const hasMultipleCaseIqSessions = boundHomesBySession.size > 1;
+    const slotLabelBySessionId = new Map<string, string>();
+    for (const slot of sessionSlots ?? []) {
+      if (slot.sessionId) slotLabelBySessionId.set(slot.sessionId, slot.label);
+    }
+
+    for (const [sid, sessionBoundHome] of boundHomesBySession) {
+      const sessionConfig = configsBySession.get(sid) ?? caseIqConfig;
+      const sessionLabel = hasMultipleCaseIqSessions
+        ? slotLabelBySessionId.get(sid) ?? `CaseIQ session (${sid.slice(0, 8)})`
+        : "CaseIQ session";
+      const sessionMcpMap = new Map<string, ParsedMcpServerEntry>();
       for (const fileName of ["mcp-config.json", "mcp-config-channel.json"]) {
         const entries = await readMcpServersFromFile({
-          filePath: path.join(/* turbopackIgnore: true */ boundHome, fileName),
-          sourceLabel: "CaseIQ session",
+          filePath: path.join(/* turbopackIgnore: true */ sessionBoundHome, fileName),
+          sourceLabel: sessionLabel,
           scope: "CASEIQ",
           disabledServerNames: new Set(),
           platform,
-          caseIqConfiguration: caseIqConfig,
+          caseIqConfiguration: sessionConfig,
         });
+        // Preserve mcp-config-channel.json overriding mcp-config.json within the same session.
         for (const [key, entry] of entries) {
-          caseIqMcpMap.set(key, entry);
+          sessionMcpMap.set(key, entry);
         }
+      }
+      for (const [key, entry] of sessionMcpMap) {
+        configuredCaseIqServers.add(key);
+        caseIqSessionEntries.push(entry);
       }
     }
 
-    if (caseIqMcpMap.size === 0 && caseIqRoot) {
+    const caseIqFallbackMap = new Map<string, ParsedMcpServerEntry>();
+    if (configuredCaseIqServers.size === 0 && caseIqRoot) {
       const rootEntries = await readMcpServersFromFile({
         filePath: path.join(/* turbopackIgnore: true */ caseIqRoot, "mcp-config.json"),
         sourceLabel: "CaseIQ (mcp-config.json)",
@@ -976,11 +1031,12 @@ export async function inspectWorkCapabilities(
         caseIqConfiguration: caseIqConfig,
       });
       for (const [key, entry] of rootEntries) {
-        caseIqMcpMap.set(key, entry);
+        configuredCaseIqServers.add(key);
+        caseIqFallbackMap.set(key, entry);
       }
     }
 
-    const launcherDisabled = caseIqMcpMap.has("supportiq")
+    const launcherDisabled = configuredCaseIqServers.has("supportiq")
       ? new Set(["conductor-dataverse"])
       : new Set<string>();
 
@@ -1000,7 +1056,9 @@ export async function inspectWorkCapabilities(
           caseIqConfiguration: caseIqConfig,
         });
         for (const [key, entry] of packMcp) {
-          if (!caseIqMcpMap.has(key)) caseIqMcpMap.set(key, entry);
+          if (!configuredCaseIqServers.has(key) && !caseIqFallbackMap.has(key)) {
+            caseIqFallbackMap.set(key, entry);
+          }
         }
       }
     }
@@ -1016,35 +1074,41 @@ export async function inspectWorkCapabilities(
         caseIqConfiguration: caseIqConfig,
       });
       for (const [key, entry] of workspaceEntries) {
-        if (!caseIqMcpMap.has(key)) caseIqMcpMap.set(key, entry);
+        if (!configuredCaseIqServers.has(key) && !caseIqFallbackMap.has(key)) {
+          caseIqFallbackMap.set(key, entry);
+        }
       }
     }
 
-    if (caseIqSessionId && boundHome) {
+    for (const [sid, sessionBoundHome] of boundHomesBySession) {
+      const sessionConfig = configsBySession.get(sid) ?? caseIqConfig;
+      const historyLabel = hasMultipleCaseIqSessions
+        ? `${slotLabelBySessionId.get(sid) ?? `CaseIQ (${sid.slice(0, 8)})`} history`
+        : "CaseIQ session history";
       try {
         const requested = requestedMcpTools(
-          await readCompatibleCopilotSessionEvents(caseIqSessionId, boundHome),
+          await readCompatibleCopilotSessionEvents(sid, sessionBoundHome),
         );
         for (const server of requested) {
           const lower = server.serverName.toLowerCase();
-          if (caseIqMcpMap.has(lower)) continue;
-          const automatic = caseIqConfig
-            ? caseIqMcpAutomaticMode(caseIqConfig, server.serverName)
+          if (configuredCaseIqServers.has(lower) || caseIqFallbackMap.has(lower)) continue;
+          const automatic = sessionConfig
+            ? caseIqMcpAutomaticMode(sessionConfig, server.serverName)
             : false;
           const approvedTools =
-            caseIqConfig?.servers.find((item) => item.serverName === server.serverName)
+            sessionConfig?.servers.find((item) => item.serverName === server.serverName)
               ?.approvedTools ?? [];
-          caseIqMcpMap.set(lower, {
+          caseIqSessionEntries.push({
             name: server.serverName,
             transport: "http",
             transportLabel: "Recorded in Session",
             targetSummary: `${server.tools.length} tool${server.tools.length === 1 ? "" : "s"} requested in session history`,
-            sourceLabel: "CaseIQ session history",
+            sourceLabel: historyLabel,
             scope: "CASEIQ",
             enabled: true,
             disabledReason: null,
             tools: server.tools.map((tool) => tool.name),
-            caseIqApproval: caseIqConfig
+            caseIqApproval: sessionConfig
               ? { mode: automatic ? "automatic" : "individual", approvedToolCount: approvedTools.length }
               : null,
           });
@@ -1054,7 +1118,7 @@ export async function inspectWorkCapabilities(
       }
     }
 
-    rawMcpEntries.push(...caseIqMcpMap.values());
+    rawMcpEntries.push(...caseIqSessionEntries, ...caseIqFallbackMap.values());
   }
 
   return {

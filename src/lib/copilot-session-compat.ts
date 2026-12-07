@@ -156,13 +156,52 @@ export function upgradeLegacySessionContent(content: string): {
   return { content: upgradedLines.join("\n"), repairedEvents, events };
 }
 
+type CachedSessionSnapshotEntry = {
+  stamp: string;
+  events: unknown[];
+  incompleteTail: boolean;
+  size: number;
+  modifiedAt: Date;
+};
+
+const globalForSessionSnapshotCache = globalThis as unknown as {
+  workboardSessionSnapshotCache?: Map<string, CachedSessionSnapshotEntry>;
+  workboardSessionSnapshotCacheBytes?: number;
+};
+
+const SESSION_SNAPSHOT_CACHE_MAX = 32;
+const SESSION_SNAPSHOT_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const SESSION_SNAPSHOT_CACHE_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+
+function getSessionSnapshotCache(): Map<string, CachedSessionSnapshotEntry> {
+  if (!globalForSessionSnapshotCache.workboardSessionSnapshotCache) {
+    globalForSessionSnapshotCache.workboardSessionSnapshotCache = new Map();
+    globalForSessionSnapshotCache.workboardSessionSnapshotCacheBytes = 0;
+  }
+  return globalForSessionSnapshotCache.workboardSessionSnapshotCache;
+}
+
+function getCachedBytes(): number {
+  return globalForSessionSnapshotCache.workboardSessionSnapshotCacheBytes ?? 0;
+}
+
+function setCachedBytes(bytes: number): void {
+  globalForSessionSnapshotCache.workboardSessionSnapshotCacheBytes = Math.max(0, bytes);
+}
+
+function deleteCachedSnapshot(cache: Map<string, CachedSessionSnapshotEntry>, key: string): void {
+  const existing = cache.get(key);
+  if (!existing) return;
+  cache.delete(key);
+  setCachedBytes(getCachedBytes() - existing.size);
+}
+
 export async function readCompatibleCopilotSessionEvents(
   sessionId: string,
   baseDirectory?: string
 ): Promise<unknown[]> {
-  const { eventsPath } = getSessionPaths(sessionId, baseDirectory);
-  const content = await readFile(/* turbopackIgnore: true */ eventsPath, "utf8");
-  return upgradeLegacySessionContent(content).events;
+  const snapshot = await readCopilotSessionSnapshot(sessionId, baseDirectory);
+  return [...snapshot.events];
 }
 
 export async function readCopilotSessionSnapshot(
@@ -170,8 +209,20 @@ export async function readCopilotSessionSnapshot(
   baseDirectory?: string
 ): Promise<{ events: unknown[]; incompleteTail: boolean; size: number; modifiedAt: Date }> {
   const { eventsPath } = getSessionPaths(sessionId, baseDirectory);
-  const content = await readFile(/* turbopackIgnore: true */ eventsPath, "utf8");
   const file = await stat(/* turbopackIgnore: true */ eventsPath);
+  const stamp = `${file.ino}:${file.size}:${file.mtimeMs}:${file.ctimeMs}`;
+  const cache = getSessionSnapshotCache();
+  const hit = cache.get(eventsPath);
+  if (hit && hit.stamp === stamp) {
+    return {
+      events: [...hit.events],
+      incompleteTail: hit.incompleteTail,
+      size: hit.size,
+      modifiedAt: hit.modifiedAt,
+    };
+  }
+  const content = await readFile(/* turbopackIgnore: true */ eventsPath, "utf8");
+  const byteSize = Buffer.byteLength(content, "utf8");
   const boundary = content.lastIndexOf("\n") + 1;
   const tail = content.slice(boundary);
   let incompleteTail = false;
@@ -182,12 +233,40 @@ export async function readCopilotSessionSnapshot(
       incompleteTail = true;
     }
   }
-  const snapshot = incompleteTail ? content.slice(0, boundary) : content;
-  return {
-    events: upgradeLegacySessionContent(snapshot).events,
+  const snapshotText = incompleteTail ? content.slice(0, boundary) : content;
+  const parsed = upgradeLegacySessionContent(snapshotText).events;
+  const entry: CachedSessionSnapshotEntry = {
+    stamp,
+    events: parsed,
     incompleteTail,
-    size: Buffer.byteLength(content, "utf8"),
+    size: byteSize,
     modifiedAt: file.mtime,
+  };
+  // Only cache complete snapshots within the per-entry and total byte budgets when size matches pre-read stat.
+  if (
+    !incompleteTail &&
+    byteSize === file.size &&
+    byteSize <= SESSION_SNAPSHOT_CACHE_MAX_ENTRY_BYTES
+  ) {
+    deleteCachedSnapshot(cache, eventsPath);
+    while (
+      cache.size >= SESSION_SNAPSHOT_CACHE_MAX ||
+      (cache.size > 0 && getCachedBytes() + byteSize > SESSION_SNAPSHOT_CACHE_MAX_TOTAL_BYTES)
+    ) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      deleteCachedSnapshot(cache, oldestKey);
+    }
+    if (getCachedBytes() + byteSize <= SESSION_SNAPSHOT_CACHE_MAX_TOTAL_BYTES) {
+      cache.set(eventsPath, entry);
+      setCachedBytes(getCachedBytes() + byteSize);
+    }
+  }
+  return {
+    events: [...entry.events],
+    incompleteTail: entry.incompleteTail,
+    size: entry.size,
+    modifiedAt: entry.modifiedAt,
   };
 }
 

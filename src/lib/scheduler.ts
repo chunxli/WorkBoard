@@ -5,7 +5,16 @@ import { createPendingRun, executeRun } from "@/lib/task-executor";
 
 type ScheduleConfig = { expression: string; repoId: string; waitForPreviousRuns: boolean };
 
-const activeJobs = new Map<string, ScheduleConfig & { job: ScheduledTask }>();
+const globalForScheduler = globalThis as unknown as {
+  workboardSchedulerJobs?: Map<string, ScheduleConfig & { job: ScheduledTask }>;
+  workboardSchedulerStarted?: boolean;
+  workboardSchedulerTimer?: ReturnType<typeof setInterval>;
+};
+
+const activeJobs =
+  globalForScheduler.workboardSchedulerJobs ??
+  new Map<string, ScheduleConfig & { job: ScheduledTask }>();
+globalForScheduler.workboardSchedulerJobs = activeJobs;
 
 async function triggerScheduledTask(taskId: string, repoId: string, waitForPreviousRuns: boolean) {
   const run = await createPendingRun(taskId, "SCHEDULE");
@@ -63,14 +72,14 @@ export async function syncSchedules() {
 }
 
 
-let started = false;
-
 /** Starts the periodic reconciliation loop once per server process. */
 export function startScheduler() {
-  if (started) return;
-  started = true;
+  if (globalForScheduler.workboardSchedulerStarted) return;
+  globalForScheduler.workboardSchedulerStarted = true;
   syncSchedules().catch((err) => console.error("[scheduler] initial sync failed:", err));
-  setInterval(() => {
+  const timer = setInterval(() => {
     syncSchedules().catch((err) => console.error("[scheduler] sync failed:", err));
   }, 30_000);
+  timer.unref?.();
+  globalForScheduler.workboardSchedulerTimer = timer;
 }

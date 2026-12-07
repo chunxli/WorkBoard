@@ -12,12 +12,14 @@ import { CopilotCompletionTracker, type CopilotCompletionSummary } from "@/lib/c
 import { stopCopilotProcess } from "@/lib/copilot-process";
 import {
   buildCopilotEnvironment, createRunEmitter, getRunLogPath, INCOMPLETE_SESSION_PROMPT,
-  isModelUnavailableError, registerNativeRunControl, releaseRunEmitter, resolveCopilotTimeoutMs,
+  isModelUnavailableError, isUnsupportedContextTierError, isUnsupportedReasoningEffortError,
+  registerNativeRunControl, releaseRunEmitter, resolveCopilotTimeoutMs,
   type CopilotRunEvent, type StartCopilotRunOptions, startCopilotRun,
 } from "@/lib/copilot-runner";
+import { stepDownReasoningEffort } from "@/lib/copilot-model-catalog";
 import { analyzeCopilotSessionEvents, readCopilotSessionInsights, subtractCopilotTokenUsage } from "@/lib/copilot-session-insights";
 import { getCaseIqStateRoot } from "@/lib/native-runtime-paths";
-import { redactJsonlLine, redactSensitiveToolOutput } from "@/lib/secret-redaction";
+import { createLineStreamRedactor, redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { readNativeSessionBindingSync } from "@/lib/native-session-bindings";
 import {
   persistCaseIqRetryCancellation, readCaseIqAttemptExit, readOptionalCaseIqBridgeJson, requestCaseIqBridgeCancellation,
@@ -228,16 +230,19 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
   const privatePrefixes = [privateRoot, privateRoot.replaceAll("\\", "/"), JSON.stringify(privateRoot).slice(1, -1)];
   const privatePathPattern = new RegExp(privatePrefixes.map((prefix) => prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
     process.platform === "win32" ? "gi" : "g");
-  const redact = (text: string) => {
+  const stdoutRedactor = createLineStreamRedactor();
+  const stderrRedactor = createLineStreamRedactor();
+  const redact = (text: string, stream: "stdout" | "stderr" = "stderr") => {
     const withoutPaths = text.replace(privatePathPattern, "<private CaseIQ>");
     const endsWithNewline = withoutPaths.endsWith("\n");
     const rawLines = endsWithNewline ? withoutPaths.slice(0, -1).split("\n") : withoutPaths.split("\n");
-    const scrubbed = rawLines.map((line) => redactJsonlLine(line)).join("\n");
+    const redactor = stream === "stdout" ? stdoutRedactor : stderrRedactor;
+    const scrubbed = rawLines.map((line) => redactor(line)).join("\n");
     return endsWithNewline ? `${scrubbed}\n` : scrubbed;
   };
   let recentOutput = "";
   const output = (text: string, stream: "stdout" | "stderr") => {
-    const safeText = redact(text);
+    const safeText = redact(text, stream);
     recentOutput = (recentOutput + safeText).slice(-16_384);
     pendingWrites = pendingWrites.then(async () => {
       if (writeError !== null) return;
@@ -335,6 +340,10 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
     let resume = options.resumeSession === true;
     let attachments = options.attachmentPaths ?? [];
     let launchAuthorized = false;
+    let activeContextTier: string | null = options.contextTier ?? null;
+    let activeReasoningEffort: string | null = options.reasoningEffort ?? null;
+    let effortRetryCount = 0;
+    let contextTierDropped = false;
     while (true) {
       await pendingWrites;
       if (writeError !== null) throw writeError;
@@ -347,7 +356,7 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
         userId: options.userId, workId: options.workId, workingDirectory: options.repoPath,
         sessionId: options.sessionId, runId: options.runId, prompt, resume, attachments,
         sharedInputDirectory: options.pairedWorkspace?.inputDirectory,
-        model, agent: options.agent, contextTier: options.contextTier, reasoningEffort: options.reasoningEffort,
+        model, agent: options.agent, contextTier: activeContextTier, reasoningEffort: activeReasoningEffort,
         timeoutMs: deadline === null ? null : Math.max(50, deadline - Date.now()),
         testExecutableArgs: options.testExecutableArgs,
         onStartupStage: reportStartup,
@@ -491,11 +500,49 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
         : null;
       const exitCode = code === 0 && launcher.bridgeExitCode === 0 ? native.exitCode : code || launcher.bridgeExitCode;
       if (cancelled || timedOut) return result(exitCode, null, usage);
+      if (
+        exitCode !== 0 &&
+        effortRetryCount < 4 &&
+        activeReasoningEffort &&
+        isUnsupportedReasoningEffortError(recentOutput)
+      ) {
+        retryingAfter = attempt;
+        effortRetryCount++;
+        const previousEffort = activeReasoningEffort;
+        activeReasoningEffort = stepDownReasoningEffort(previousEffort);
+        resume = insights.eventCount > 0;
+        cursor = insights.eventCount;
+        const notice = activeReasoningEffort
+          ? `[Work Board] Reasoning effort "${previousEffort}" is not supported by "${model ?? "CaseIQ default"}"; retrying with "${activeReasoningEffort}".\n`
+          : `[Work Board] Reasoning effort "${previousEffort}" is not supported by "${model ?? "CaseIQ default"}"; retrying with model default effort.\n`;
+        output(notice, "stderr");
+        attemptNumber++;
+        continue;
+      }
+      if (
+        exitCode !== 0 &&
+        !contextTierDropped &&
+        activeContextTier === "long_context" &&
+        isUnsupportedContextTierError(recentOutput)
+      ) {
+        retryingAfter = attempt;
+        contextTierDropped = true;
+        activeContextTier = null;
+        resume = insights.eventCount > 0;
+        cursor = insights.eventCount;
+        output(`[Work Board] Context tier "long_context" is not supported by "${model ?? "CaseIQ default"}"; retrying with default context.\n`, "stderr");
+        attemptNumber++;
+        continue;
+      }
       if (exitCode !== 0 && !fallbackAttempted && options.fallbackModel && options.fallbackModel !== model &&
           isModelUnavailableError(recentOutput)) {
         retryingAfter = attempt;
         fallbackAttempted = true;
         model = options.fallbackModel;
+        activeReasoningEffort = options.reasoningEffort ?? null;
+        activeContextTier = options.contextTier ?? null;
+        effortRetryCount = 0;
+        contextTierDropped = false;
         resume = insights.eventCount > 0;
         cursor = insights.eventCount;
         output("[Work Board] Retrying the same CaseIQ runtime with the selected fallback model.\n", "stderr");
@@ -503,7 +550,11 @@ export async function startCaseIqRun(options: CaseIqRunOptions): Promise<RunResu
         continue;
       }
       const issue = exitCode === 0
-        ? insights.eventCount === 0 ? "the bound CaseIQ session history is unavailable" : completionIssue(completion)
+        ? insights.incompleteTail
+          ? "the bound CaseIQ session history ended with an incomplete record"
+          : insights.eventCount === 0
+            ? "the bound CaseIQ session history is unavailable"
+            : completionIssue(completion)
         : null;
       if (issue && continuationCount < maxIncompleteContinuations && insights.eventCount > 0) {
         retryingAfter = attempt;

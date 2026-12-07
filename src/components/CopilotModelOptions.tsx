@@ -6,12 +6,13 @@ import {
   type CopilotModelCatalog,
 } from "@/lib/copilot-model-catalog";
 
-export function useCopilotModelCatalog() {
+export function useCopilotModelCatalog(enabled = true) {
   const [catalog, setCatalog] = useState<CopilotModelCatalog | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     void fetch(`/api/copilot/models${revision ? "?refresh=1" : ""}`, {
       cache: "no-store", signal: controller.signal,
@@ -29,8 +30,9 @@ export function useCopilotModelCatalog() {
       setError(failure instanceof Error ? failure.message : "Could not verify model availability.");
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [revision]);
-  return { catalog, loading, error, refresh: () => {
+  }, [enabled, revision]);
+  return { catalog, loading: enabled && loading, error, refresh: () => {
+    if (!enabled) return;
     setLoading(true);
     setError(null);
     setRevision((value) => value + 1);

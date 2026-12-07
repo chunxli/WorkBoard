@@ -13,7 +13,7 @@ function getServerRealpathNative(): ((target: string) => string) | null {
 
 export function stripWin32DevicePrefix(input: string): string {
   const trimmed = input.trim();
-  const match = /^\\\\[.?]\\([A-Za-z]:[\\/](?:.*)?)$/.exec(trimmed);
+  const match = /^[\\/]{2}[.?][\\/]([A-Za-z]:[\\/](?:.*)?)$/.exec(trimmed);
   return match ? match[1] : trimmed;
 }
 
@@ -222,10 +222,17 @@ export function isDisallowedUncPath(
   if (env.WORKBOARD_ALLOW_UNC_PATHS === "true") return false;
   const trimmed = candidate.trim();
   if (!trimmed) return false;
-  if (/^\\\\\?\\UNC\\/i.test(trimmed)) return true;
-  if (/^\\\\[.?]\\[A-Za-z]:[\\/]/.test(trimmed)) return false;
-  if (/^\\\\[.?]\\/.test(trimmed)) return true;
-  return /^(\\\\|\/\/)/.test(trimmed);
+  if (/^[\\/]{2}/.test(trimmed)) {
+    if (/^[\\/]{2}[.?][\\/]UNC[\\/]/i.test(trimmed)) return true;
+    const driveDeviceMatch = /^[\\/]{2}[.?][\\/]([A-Za-z]:[\\/](?:.*)?)$/.exec(trimmed);
+    if (!driveDeviceMatch) return true;
+    const segments = driveDeviceMatch[1].split(/[\\/]+/);
+    if (segments.includes("..")) return true;
+    const resolvedInner = path.resolve(/* turbopackIgnore: true */ driveDeviceMatch[1]);
+    return /^[\\/]{2}/.test(resolvedInner);
+  }
+  const resolved = path.resolve(/* turbopackIgnore: true */ stripWin32DevicePrefix(trimmed));
+  return /^[\\/]{2}/.test(resolved);
 }
 
 export function escapeWindowsTerminalArg(value: string): string {

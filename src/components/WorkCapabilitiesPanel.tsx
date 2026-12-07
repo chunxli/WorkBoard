@@ -381,7 +381,11 @@ export function WorkCapabilitiesView({
                 {(
                   [
                     { value: "ALL" as const, label: "All" },
-                    ...data.activeScopes.map((item) => ({ value: item.scope, label: item.label })),
+                    ...Array.from(
+                      new Map(
+                        data.activeScopes.map((item) => [item.scope, { value: item.scope, label: item.label }]),
+                      ).values(),
+                    ),
                   ]
                 ).map((option) => {
                   const count = (isSkills ? data.skills : data.mcpServers).filter(

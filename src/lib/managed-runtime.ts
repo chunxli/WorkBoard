@@ -8,7 +8,13 @@ import {
   type PermissionHandler,
   type SessionConfig,
 } from "@github/copilot-sdk";
-import { isProtectedHostSecretPath, pathIsWithin, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
+import {
+  isProtectedHostSecretPath,
+  pathIsWithin,
+  resolveCanonicalHostPath,
+  sanitizeWin32PathSegments,
+  stripWin32DevicePrefix,
+} from "@/lib/native-runtime-paths";
 import {
   RuntimeControlError,
   safeRuntimeUrl,
@@ -191,16 +197,67 @@ export class ManagedRuntime {
   private shellCommandMentionsProtectedSecret(commandText: string): boolean {
     if (!commandText) return false;
     if (
-      /(?:^|[\s"'\\/])(?:\.ssh|\.copilot|\.workboard|\.aws|\.azure|\.kube|\.gnupg|\.git-credentials|\.netrc|_netrc|dev\.db)(?:$|[\s"'\\/:])/i.test(
+      /(?:^|[\s"'\\/])(?:\.ssh|\.copilot|\.workboard|\.aws|\.azure|\.kube|\.gnupg|\.git-credentials|\.netrc|_netrc|dev\.db(?:-(?:wal|shm|journal))?)(?:$|[\s"'\\/:])/i.test(
         commandText,
       )
     ) {
+      return true;
+    }
+    if (/(?:^|[\s"'\\/])\.git[\\/](?:config|hooks)(?:$|[\s"'\\/:])/i.test(commandText)) {
+      return true;
+    }
+    if (/(?:^|[\s"'\\/])(?:\.en[?*]|(?:\.|['"]\s*\+\s*['"])env\b|\.ss[?*])/i.test(commandText)) {
+      return true;
+    }
+    if (/(?:^|[\s"'\\/])data[\\/](?:run-logs|caseiq|work-board|repos|dev\.db)/i.test(commandText)) {
       return true;
     }
     const envMatches = commandText.match(/(?:^|[\s"'\\/])(\.env(?:\.[a-z0-9_-]+)?)(?:$|[\s"'\\/:])/gi) ?? [];
     return envMatches.some(
       (token) => !/\.env\.(?:example|sample|template)\b/i.test(token),
     );
+  }
+
+  private pathTargetsGitMetadata(candidate: string): boolean {
+    const check = (value: string) => {
+      const normalized = value.replace(/\\/g, "/");
+      return (
+        /(?:^|\/)\.git(?:\/|$)/i.test(normalized) ||
+        /(?:^|\/)\.gitattributes$/i.test(normalized) ||
+        /(?:^|\/)\.workboard(?:\/|$)/i.test(normalized) ||
+        /(?:^|\/)\.mcp\.json$/i.test(normalized) ||
+        /(?:^|\/)\.vscode\/mcp\.json$/i.test(normalized) ||
+        /(?:^|\/)\.github\/copilot(?:\/|$)/i.test(normalized)
+      );
+    };
+    const lexical = sanitizeWin32PathSegments(candidate);
+    if (check(candidate) || check(lexical)) return true;
+    const canonical = resolveCanonicalHostPath(candidate);
+    return canonical !== lexical && check(canonical);
+  }
+
+  private isSafeAllowlistedShellCommand(commandText: string): boolean {
+    const trimmed = commandText.trim();
+    if (!trimmed) return false;
+    // Reject all shell metacharacters, subexpressions ((...), =(...)), quotes, expansions, globs, escapes, and redirects.
+    if (/[;|&><`$\r\n(){}[\]@%!~*?'"\\=]/.test(trimmed)) return false;
+    const tokens = trimmed.split(/\s+/);
+    const executable = tokens[0]?.toLowerCase();
+    if (executable === "pwd") {
+      return tokens.length === 1;
+    }
+    if (executable !== "ls" && executable !== "dir") {
+      return false;
+    }
+    const safeFlags = new Set(["-l", "-a", "-la", "-al", "-1", "-h", "-lh", "-lah", "-alh", "/b", "/w"]);
+    for (const arg of tokens.slice(1)) {
+      if (safeFlags.has(arg.toLowerCase())) continue;
+      if (arg.startsWith("-") || arg.startsWith("/")) return false;
+      // Only allow simple workspace-relative paths without parent traversal or drive/ADS colons.
+      if (!/^[A-Za-z0-9._/-]+$/.test(arg) || arg.includes("..")) return false;
+      if (this.pathTargetsGitMetadata(arg) || isProtectedHostSecretPath(arg)) return false;
+    }
+    return true;
   }
 
   private requiresInteractiveBoundaryApproval(
@@ -224,19 +281,15 @@ export class ManagedRuntime {
     if (!this.policy.enforceWorkspaceBoundary) {
       return false;
     }
-    if (
-      request.kind === "url" ||
-      request.kind === "extension-env-access" ||
-      request.kind === "extension-permission-access" ||
-      request.kind === "extension-management"
-    ) {
-      return true;
-    }
-    if (this.policy.workspaceRoot) {
-      if (candidatePaths.some((candidate) => !pathIsWithin(this.policy.workspaceRoot!, candidate))) {
-        return true;
-      }
-      if (request.kind === "shell") {
+    // Strict allowlist in workspace-bounded (default) mode: only in-workspace read/write
+    // (excluding .git metadata and .gitattributes) and safe non-chained read-only/test
+    // shell commands may auto-approve; arbitrary scripts/interpreters, mcp, url,
+    // custom-tool, hook, workflow, memory, extension-*, and any future kind require confirmation.
+    if (request.kind === "shell") {
+      if (this.policy.workspaceRoot) {
+        if (candidatePaths.some((candidate) => !pathIsWithin(this.policy.workspaceRoot!, candidate))) {
+          return true;
+        }
         if (
           "resolvedWorkingDirectory" in request &&
           typeof request.resolvedWorkingDirectory === "string" &&
@@ -244,18 +297,34 @@ export class ManagedRuntime {
         ) {
           return true;
         }
-        if ("possibleUrls" in request && Array.isArray(request.possibleUrls) && request.possibleUrls.length > 0) {
-          return true;
-        }
-        if (
-          "fullCommandText" in request &&
-          typeof request.fullCommandText === "string" &&
-          /\b(?:Invoke-WebRequest|Invoke-RestMethod|curl(?:\.exe)?|wget(?:\.exe)?|Start-BitsTransfer)\b/i.test(
-            request.fullCommandText,
-          )
-        ) {
-          return true;
-        }
+      }
+      if ("possibleUrls" in request && Array.isArray(request.possibleUrls) && request.possibleUrls.length > 0) {
+        return true;
+      }
+      if (
+        !("fullCommandText" in request) ||
+        typeof request.fullCommandText !== "string" ||
+        !this.isSafeAllowlistedShellCommand(request.fullCommandText)
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (request.kind !== "read" && request.kind !== "write") {
+      return true;
+    }
+    if (
+      request.kind === "write" &&
+      candidatePaths.some((candidate) => this.pathTargetsGitMetadata(candidate))
+    ) {
+      return true;
+    }
+    if (this.policy.workspaceRoot) {
+      if (candidatePaths.length === 0) {
+        return true;
+      }
+      if (candidatePaths.some((candidate) => !pathIsWithin(this.policy.workspaceRoot!, candidate))) {
+        return true;
       }
     }
     return false;

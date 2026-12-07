@@ -5,7 +5,7 @@ import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, us
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowDown, Bot, Check, ChevronDown, Download, ListPlus, LoaderCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Radio, Send, TerminalSquare, User, Wrench } from "lucide-react";
 import {
-  defaultWorkPaneCollapsed, readWorkPaneCollapsed, WORK_PANE_COLLAPSED_KEY,
+  applyWorkPaneCollapsed, defaultWorkPaneCollapsed, readWorkPaneCollapsed, WORK_PANE_COLLAPSED_KEY,
   type WorkPane, type WorkPaneCollapsed,
 } from "@/lib/work-pane-layout";
 import MarkdownResult from "@/components/MarkdownResult";
@@ -483,13 +483,18 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     window.history.replaceState(null, "", url.href);
   };
   const selectedPanel = hasWorkspace ? searchParams.get("panel") ?? "conversation" : localPanel;
-  const setSelectedPanel = useCallback((panel: string) => {
+  const setSelectedPanel = useCallback((panel: string, targetSessionId?: string) => {
     if (!hasWorkspace) { setLocalPanel(panel); return; }
     const url = new URL(window.location.href);
     if (panel === "conversation") url.searchParams.delete("panel");
     else url.searchParams.set("panel", panel);
+    if (targetSessionId) {
+      url.searchParams.set("sessionId", targetSessionId);
+      router.replace(`${url.pathname}${url.search}`, { scroll: false });
+      return;
+    }
     window.history.replaceState(null, "", url.href);
-  }, [hasWorkspace]);
+  }, [hasWorkspace, router]);
   const [pending, setPending] = useState<{ runId: string; text: string; afterOffset: number; attachments?: WorkAttachment[] } | null>(null);
   const [scrollRequest, setScrollRequest] = useState(0);
   const container = useRef<HTMLDivElement>(null);
@@ -1206,6 +1211,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       const target = typeof nextCollapsed === "boolean" ? nextCollapsed : !prior[side];
       if (prior[side] === target) return prior;
       const next = { ...prior, [side]: target };
+      applyWorkPaneCollapsed(document.documentElement, next);
       try { window.localStorage.setItem(WORK_PANE_COLLAPSED_KEY, JSON.stringify(next)); }
       catch (error) { console.warn("[Work Board] Could not save collapsed panel state.", error); }
       return next;
@@ -1217,7 +1223,9 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     const timer = setTimeout(() => {
       if (editedCollapsedPanes.current) return;
       try {
-        setCollapsedPanes(readWorkPaneCollapsed(window.localStorage.getItem(WORK_PANE_COLLAPSED_KEY)));
+        const restored = readWorkPaneCollapsed(window.localStorage.getItem(WORK_PANE_COLLAPSED_KEY));
+        applyWorkPaneCollapsed(document.documentElement, restored);
+        setCollapsedPanes(restored);
       } catch (error) {
         console.warn("[Work Board] Could not restore collapsed panel state.", error);
       }
@@ -1543,7 +1551,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
                 lane={{ kind: engine, slotKey: key, label, model, reasoningEffort, sessionId, terminalResume }}
                 visible={shown && activePanel === "conversation"} onLaneControl={recordLaneControl}
                 resultFiles={fileBrowser && hasWorkspace ? { panelId: filesId, open: (opener) => openResultFiles(key, opener) } : undefined}
-                onOpenConfiguration={engine === "CASEIQ" ? () => setSelectedPanel("mcp") : undefined} />;
+                onOpenConfiguration={engine === "CASEIQ" ? () => setSelectedPanel("mcp", sessionId) : undefined} />;
             }} />
           : <>
           {isLive && runId && runtimeEngine === "SDK" && <ManagedRuntimePanel key={runId} workId={workId} runId={runId} />}

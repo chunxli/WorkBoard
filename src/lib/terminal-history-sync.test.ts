@@ -10,9 +10,9 @@ import { PrismaClient } from "@/generated/prisma/client";
 import { PrismaBetterSqlite3 } from "@prisma/adapter-better-sqlite3";
 
 const database = vi.hoisted(() => ({
-  run: { findUniqueOrThrow: vi.fn(), findFirst: vi.fn(), update: vi.fn(), create: vi.fn() },
+  run: { findUniqueOrThrow: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn(), create: vi.fn() },
   terminalLaunch: { findUniqueOrThrow: vi.fn(), updateMany: vi.fn(), create: vi.fn() },
-  work: { update: vi.fn() },
+  work: { update: vi.fn(), updateMany: vi.fn() },
   $transaction: vi.fn(),
 }));
 const wrapperIdentity = vi.hoisted(() => vi.fn());
@@ -48,9 +48,13 @@ beforeEach(async () => {
   vi.spyOn(process, "cwd").mockReturnValue(directory);
   vi.stubEnv("COPILOT_HOME", path.join(directory, "copilot"));
   database.run.findFirst.mockResolvedValue(null);
+  database.run.findMany.mockResolvedValue([]);
   database.work.update.mockResolvedValue({});
+  database.work.updateMany.mockResolvedValue({ count: 1 });
   wrapperIdentity.mockResolvedValue(true);
-  database.$transaction.mockImplementation(async (operations: Promise<unknown>[]) => Promise.all(operations));
+  database.$transaction.mockImplementation(async (operations: Promise<unknown>[] | ((tx: typeof database) => Promise<unknown>)) =>
+    typeof operations === "function" ? operations(database) : Promise.all(operations),
+  );
 });
 
 afterEach(async () => {

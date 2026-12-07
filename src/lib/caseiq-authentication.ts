@@ -28,8 +28,8 @@ import { withRunStartLock } from "@/lib/run-start-lock";
 import { spawnDetached } from "@/lib/terminal-resume";
 import { escapeWindowsTerminalArg } from "@/lib/native-runtime-paths";
 import {
-  caseIqAuthenticationActivity, caseIqAuthenticationDirectory, readCaseIqAuthentication,
-  readCaseIqNativeConnection, writeCaseIqAuthentication, type StoredCaseIqAuthentication,
+  caseIqAuthenticationActivity, caseIqAuthenticationBlockedReason, caseIqAuthenticationDirectory,
+  readCaseIqAuthentication, readCaseIqNativeConnection, writeCaseIqAuthentication, type StoredCaseIqAuthentication,
 } from "@/lib/caseiq-authentication-state";
 import { cleanStaleCopilotCredentials, inspectWindowsCredentialManager } from "@/lib/windows-credential-manager";
 import type { CaseIqAuthenticationStatus } from "@/lib/caseiq-options";
@@ -201,9 +201,10 @@ async function inspectBlockingCaseIqRuns(
   const blockingRuns = pairedCaseIq && work
     ? active.filter((candidate) => {
         const siblingSlot = findWorkSessionSlotBySessionId(work, candidate.copilotSessionId);
+        const isDistinctSiblingSlot = Boolean(siblingSlot && siblingSlot.sessionId !== sessionId);
         return (
           candidate.workId !== workId ||
-          siblingSlot?.engine !== "CLI" ||
+          !isDistinctSiblingSlot ||
           candidate.hostname !== hostname() ||
           Boolean(candidate.taskId) ||
           Boolean(candidate.experimentVariantId) ||
@@ -237,7 +238,7 @@ export async function getCaseIqAuthenticationStatus(
   userId: string, workId: string, runId: string, local: boolean,
 ): Promise<CaseIqAuthenticationStatus> {
   const { work, run, binding } = await resolveCaseIqSessionOwner(userId, workId, runId);
-  const operation = await readCaseIqAuthentication(workId);
+  const operation = await readCaseIqAuthentication(workId, binding.sessionId);
   if (operation && operation.userId !== userId) throw new CaseIqIntegrationError("Authentication belongs to another user.", 403);
   const activity = operation ? await caseIqAuthenticationActivity(operation) : null;
   const activeBlocking = local && work.status !== "ARCHIVED" && !activity?.reserved
@@ -348,7 +349,7 @@ export async function stopCaseIqRunsAndStartAuthentication(
   waitTimeoutMs = 20_000,
 ): Promise<CaseIqAuthenticationStatus> {
   const owner = await resolveCaseIqSessionOwner(userId, workId, runId);
-  const existing = await readCaseIqAuthentication(workId);
+  const existing = await readCaseIqAuthentication(workId, owner.binding.sessionId);
   if (existing && existing.userId !== userId) throw new CaseIqIntegrationError("Authentication belongs to another user.", 403);
   if (existing?.id === requestId) {
     if (existing.sourceRunId !== runId || existing.sessionId !== owner.binding.sessionId ||
@@ -462,7 +463,7 @@ function monitorAuthentication(spec: CaseIqAuthenticationSpec, operation: Stored
     while (Date.now() < deadline) {
       if (!(await caseIqAuthenticationActivity(operation)).reserved) return;
       const accepted = await acceptCaseIqAuthentication(spec, async () => {
-        const current = await readCaseIqAuthentication(operation.workId);
+        const current = await readCaseIqAuthentication(operation.workId, operation.sessionId);
         if (current?.id !== operation.id || current.userId !== operation.userId) throw new CaseIqIntegrationError("The authentication owner changed.");
         const { work, run } = await resolveCaseIqSessionOwner(operation.userId, operation.workId, operation.sourceRunId);
         const reason = work.status === "ARCHIVED" ? "The Work was archived during sign-in preparation."
@@ -489,7 +490,7 @@ export async function startCaseIqAuthentication(
   userId: string, workId: string, runId: string, requestId: string, trustWorkFolder = false, automatic = false,
 ): Promise<CaseIqAuthenticationStatus> {
   const owner = await resolveCaseIqSessionOwner(userId, workId, runId);
-  const existing = await readCaseIqAuthentication(workId);
+  const existing = await readCaseIqAuthentication(workId, owner.binding.sessionId);
   if (existing && existing.userId !== userId) throw new CaseIqIntegrationError("Authentication belongs to another user.", 403);
   if (existing?.id === requestId) {
     if ((!automatic && existing.sourceRunId !== runId) || existing.sessionId !== owner.binding.sessionId ||
@@ -498,10 +499,18 @@ export async function startCaseIqAuthentication(
     }
     return getCaseIqAuthenticationStatus(userId, workId, runId, true);
   }
-  return withRunStartLock([`work:${workId}`, `session:${owner.binding.sessionId}`], async () => {
+  const ownerSlot = findWorkSessionSlotBySessionId(owner.work, owner.binding.sessionId);
+  const authLockKeys = ownerSlot
+    ? [`paired:${workId}:${ownerSlot.slotKey}`, `session:${owner.binding.sessionId}`]
+    : [`work:${workId}`, `session:${owner.binding.sessionId}`];
+  return withRunStartLock(authLockKeys, async () => {
     const { work, workingDirectory, run, binding } = await resolveCaseIqSessionOwner(userId, workId, runId);
+    if (ownerSlot) {
+      const slotBlocked = await caseIqAuthenticationBlockedReason([`session:${binding.sessionId}`]);
+      if (slotBlocked) throw new CaseIqIntegrationError(slotBlocked, 409);
+    }
     if (automatic) {
-      const current = await readCaseIqAuthentication(workId);
+      const current = await readCaseIqAuthentication(workId, binding.sessionId);
       if (current && current.userId !== userId) throw new CaseIqIntegrationError("Authentication belongs to another user.", 403);
       const currentConnection = current?.sessionId === binding.sessionId ? await readCaseIqNativeConnection(current, binding.oauthStorage) : null;
       const requirement = await automaticSignInRequirement(userId, workId, binding.sessionId, run, current,
@@ -551,5 +560,5 @@ export async function startCaseIqAuthentication(
     monitorAuthentication(spec, operation);
     const state = await caseIqAuthenticationActivity(operation);
     return { available: false, blockedReason: state.message, authenticationVerified: false, operation: state };
-  });
+  }, { checkWorkAuthentication: !ownerSlot });
 }

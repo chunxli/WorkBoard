@@ -1,4 +1,4 @@
-import { copyFile, link, mkdir, rm, stat } from "node:fs/promises";
+import { copyFile, link, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   captureDirectorySnapshot,
@@ -9,6 +9,7 @@ import {
   type DirectorySnapshotProgress,
 } from "@/lib/directory-snapshot";
 import { captureWorktreeTree, getWorktreeSnapshotDiff } from "@/lib/git-safety";
+import { assertNotSymlinkFile, ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
 
 export async function captureRunSourceBaseline(
   executionPath: string,
@@ -74,7 +75,8 @@ export async function inheritRunSourceBaseline(options: {
     options.targetWorkDirectory,
     options.targetRunId
   );
-  await mkdir(path.dirname(targetPath), { recursive: true });
+  await ensureSafeWorkboardDirectory(path.dirname(targetPath));
+  await assertNotSymlinkFile(targetPath);
   await rm(targetPath, { force: true });
   try {
     await link(sourcePath, targetPath);

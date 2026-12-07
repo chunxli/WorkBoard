@@ -18,6 +18,7 @@ import {
 import { startCopilotSdkRun } from "@/lib/copilot-sdk-runner";
 import { caseIqRunAlreadyFinalizing, CaseIqRunUnconfirmedError } from "@/lib/caseiq-errors";
 import { startCaseIqRun } from "@/lib/caseiq-runner";
+import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import {
   authorizeCaseIqRunLaunch, persistCaseIqPrelaunchCancellation, prepareCaseIqRunLaunch,
   sealCaseIqRunCompletion, trackInterruptedCaseIqRun,
@@ -528,15 +529,25 @@ export async function executeWorkRun(runId: string): Promise<void> {
       ? await readCopilotSessionInsights(sessionId).catch(() => null)
       : null;
 
-    if (caseIqPreparationStop) {
-      await finishCaseIqPreparationStop(caseIqPreparationStop);
-      return;
-    }
     const cachedCatalog = getCachedCopilotModelCatalog();
     const adaptedEffort = adaptReasoningEffortForModel(cachedCatalog, run.model, run.reasoningEffort);
     const adaptedContext = adaptContextTierForModel(cachedCatalog, run.model, run.contextTier);
     const effectiveReasoningEffort = adaptedEffort.effort || null;
     const effectiveContextTier = adaptedContext.contextTier || null;
+    if (adaptedEffort.adjusted || adaptedContext.adjusted) {
+      await prisma.run.update({
+        where: { id: run.id },
+        data: {
+          reasoningEffort: effectiveReasoningEffort,
+          contextTier: effectiveContextTier,
+        },
+      }).catch(() => {});
+    }
+
+    if (caseIqPreparationStop) {
+      await finishCaseIqPreparationStop(caseIqPreparationStop);
+      return;
+    }
 
     // The runner registers its cancellation control synchronously, with no await between owners.
     releaseCaseIqPreparation?.();
@@ -679,31 +690,24 @@ export async function executeWorkRun(runId: string): Promise<void> {
       return;
     }
 
-    await prisma.run.update({ where: { id: run.id }, data: outcome });
-    if (run.experimentVariantId) {
-      await prisma.experimentVariant.update({
-        where: { id: run.experimentVariantId },
-        data: {
-          status: status === "SUCCESS" ? "SUCCESS" : status === "CANCELLED" ? "CANCELLED" : "FAILED",
-          skillInvoked,
-          errorMessage: status === "SUCCESS" ? null : `Run finished with status ${status}`,
-        },
-      });
-      await refreshExperimentStatus(run.experimentVariant!.experimentId);
-    }
-
-    const otherLiveRuns = await prisma.run.count({
-      where: { workId: work.id, id: { not: run.id }, status: { in: ["PENDING", "RUNNING"] } },
+    await prisma.$transaction(async (tx) => {
+      await tx.run.update({ where: { id: run.id }, data: outcome });
+      if (run.experimentVariantId) {
+        await tx.experimentVariant.update({
+          where: { id: run.experimentVariantId },
+          data: {
+            status: status === "SUCCESS" ? "SUCCESS" : status === "CANCELLED" ? "CANCELLED" : "FAILED",
+            skillInvoked,
+            errorMessage: status === "SUCCESS" ? null : `Run finished with status ${status}`,
+          },
+        });
+        await refreshExperimentStatus(run.experimentVariant!.experimentId, tx);
+      }
+      await projectSettledWorkState(tx, work.id, status === "SUCCESS" ? "REVIEW" : "ACTIVE");
     });
-    if (otherLiveRuns === 0) {
-      await prisma.work.update({
-        where: { id: work.id },
-        data: { status: status === "SUCCESS" ? "REVIEW" : "ACTIVE" },
-      });
-    }
   } catch (error) {
     caseIqPreparationFinalizing = true;
-    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errorMessage = redactSensitiveToolOutput(error instanceof Error ? error.message : String(error));
     if (error instanceof CaseIqRunUnconfirmedError || caseIqCompletionSealed) {
       const message = caseIqCompletionSealed
         ? "CaseIQ is reconciling its saved completion receipt after a finalization error."
@@ -746,13 +750,13 @@ export async function executeWorkRun(runId: string): Promise<void> {
       return;
     }
     await publishFailureArtifacts();
-    await prisma.$transaction([
-      prisma.run.update({
+    await prisma.$transaction(async (tx) => {
+      await tx.run.update({
         where: { id: run.id },
         data: { status: "FAILED", finalCommit, errorMessage, finishedAt },
-      }),
-      prisma.work.update({ where: { id: work.id }, data: { status: "ACTIVE" } }),
-    ]);
+      });
+      await projectSettledWorkState(tx, work.id, "ACTIVE");
+    });
     if (run.experimentVariantId) {
       await prisma.experimentVariant.update({
         where: { id: run.experimentVariantId },
@@ -801,14 +805,55 @@ export async function settleCaseIqWorkRun(
   });
 }
 
-async function projectSettledWorkState(database: Pick<Prisma.TransactionClient, "work">, workId: string, status: "REVIEW" | "ACTIVE") {
+export async function projectSettledWorkState(
+  database: Pick<Prisma.TransactionClient, "work"> &
+    Partial<Pick<Prisma.TransactionClient, "run" | "workSessionSlot" | "workSessionPair">>,
+  workId: string,
+  status: "REVIEW" | "ACTIVE",
+) {
+  let effectiveStatus: "REVIEW" | "ACTIVE" = status;
+  if (effectiveStatus === "REVIEW" && typeof database.run?.findMany === "function") {
+    let sessionIds: string[] = [];
+    if (typeof database.workSessionSlot?.findMany === "function") {
+      const slots = await database.workSessionSlot.findMany({
+        where: { workId },
+        select: { sessionId: true },
+      });
+      sessionIds = slots.map((slot) => slot.sessionId);
+    }
+    if (sessionIds.length === 0 && typeof database.workSessionPair?.findUnique === "function") {
+      const pair = await database.workSessionPair.findUnique({
+        where: { workId },
+        select: { cliSessionId: true, caseIqSessionId: true },
+      });
+      if (pair) {
+        sessionIds = [pair.cliSessionId, pair.caseIqSessionId];
+      }
+    }
+    if (sessionIds.length > 1) {
+      const latestRuns = await database.run.findMany({
+        where: { workId, copilotSessionId: { in: sessionIds }, experimentVariantId: null },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: { copilotSessionId: true, status: true },
+      });
+      const latestBySession = new Map<string, string>();
+      for (const item of latestRuns) {
+        if (item.copilotSessionId && !latestBySession.has(item.copilotSessionId)) {
+          latestBySession.set(item.copilotSessionId, item.status);
+        }
+      }
+      if (sessionIds.some((sid) => latestBySession.get(sid) && latestBySession.get(sid) !== "SUCCESS")) {
+        effectiveStatus = "ACTIVE";
+      }
+    }
+  }
   await database.work.updateMany({
     where: {
       id: workId,
       status: { not: "ARCHIVED" },
       runs: { none: { status: { in: ["PENDING", "RUNNING"] } } },
     },
-    data: { status },
+    data: { status: effectiveStatus },
   });
 }
 

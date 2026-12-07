@@ -25,6 +25,31 @@ export const defaultWorkPaneCollapsed: WorkPaneCollapsed = {
   right: false,
 };
 
+export function applyWorkPaneCollapsed(
+  root: Pick<HTMLElement, "dataset">,
+  collapsed: WorkPaneCollapsed,
+) {
+  if (collapsed.left) root.dataset.workLeftCollapsed = "true";
+  else delete root.dataset.workLeftCollapsed;
+  if (collapsed.right) root.dataset.workRightCollapsed = "true";
+  else delete root.dataset.workRightCollapsed;
+}
+
+export const WORK_PANE_COLLAPSED_INITIALIZER = `(() => {
+  try {
+    const stored = localStorage.getItem(${JSON.stringify(WORK_PANE_COLLAPSED_KEY)});
+    if (stored === null) return;
+    const value = JSON.parse(stored);
+    if (!value || typeof value !== "object" || typeof value.left !== "boolean" || typeof value.right !== "boolean") {
+      throw new Error("Invalid saved Work pane collapsed state.");
+    }
+    if (value.left) document.documentElement.dataset.workLeftCollapsed = "true";
+    if (value.right) document.documentElement.dataset.workRightCollapsed = "true";
+  } catch (error) {
+    console.warn("[Work Board] Could not restore collapsed Work panels before paint.", error);
+  }
+})();`;
+
 export function readWorkPaneCollapsed(stored: string | null): WorkPaneCollapsed {
   if (stored === null) return { ...defaultWorkPaneCollapsed };
   const value: unknown = JSON.parse(stored);

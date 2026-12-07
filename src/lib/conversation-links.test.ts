@@ -70,14 +70,22 @@ describe("transformConversationLinkHref", () => {
     "file://remote-server/share/report.html",
     "\\\\remote-server\\share\\report.html",
     "//evil.example/payload",
+    "/\\evil.example/phish",
+    "\\/evil.example/phish",
+    "/\t/evil.example/phish",
+    "/\n/evil.example/phish",
     "../../etc/passwd",
   ])("blocks unsafe or traversal link %j", (unsafe) => {
     expect(transformConversationLinkHref(unsafe, { workId })).toBe("");
+    expect(transformConversationLinkHref(unsafe)).toBe("");
   });
 
   it("blocks external and protocol-relative Markdown images while allowing inline raster data URIs and Work previews", () => {
     expect(transformConversationImageSrc("https://evil.example/exfil.png?secret=1", { workId })).toBe("");
     expect(transformConversationImageSrc("//evil.example/exfil.png", { workId })).toBe("");
+    expect(transformConversationImageSrc("/\\evil.example/exfil.png", { workId })).toBe("");
+    expect(transformConversationImageSrc("\\/evil.example/exfil.png", { workId })).toBe("");
+    expect(transformConversationImageSrc("/\t/evil.example/exfil.png", { workId })).toBe("");
     expect(transformConversationImageSrc("data:image/svg+xml;base64,PHN2Zz4=", { workId })).toBe("");
     expect(transformConversationImageSrc("data:image/png;base64,iVBORw0KGgo=", { workId })).toBe(
       "data:image/png;base64,iVBORw0KGgo=",

@@ -24,11 +24,16 @@ describe("Copilot executable lookup", () => {
     execFileSync.mockReturnValue("C:\\tools\\copilot.cmd\r\nC:\\Program Files\\Copilot\\copilot.exe\r\n");
 
     expect(resolveCopilotCliExecutable()).toBe("C:\\Program Files\\Copilot\\copilot.exe");
-    expect(execFileSync).toHaveBeenCalledExactlyOnceWith("where.exe", ["copilot"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      windowsHide: true,
-    });
+    expect(execFileSync).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/System32\\where\.exe$/i),
+      ["copilot"],
+      expect.objectContaining({
+        cwd: expect.stringMatching(/System32$/i),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      }),
+    );
   });
 
   it("preserves the non-Windows lookup command and first-match behavior", () => {

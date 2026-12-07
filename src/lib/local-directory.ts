@@ -1,6 +1,6 @@
 import { mkdir, stat } from "node:fs/promises";
 import path from "node:path";
-import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
+import { isDisallowedUncPath, isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 
 const WINDOWS_RESERVED_NAMES = new Set([
   "CON",
@@ -56,7 +56,10 @@ export async function createChildDirectory(
     throw new LocalDirectoryError("UNC network paths are disabled by default", "invalid_parent");
   }
   const name = validateFolderName(requestedName);
-  const parent = path.resolve(parentPath.trim());
+  const parent = path.resolve(stripWin32DevicePrefix(parentPath));
+  if (isDisallowedUncPath(parent)) {
+    throw new LocalDirectoryError("UNC network paths are disabled by default", "invalid_parent");
+  }
   if (isProtectedHostSecretPath(parent)) {
     throw new LocalDirectoryError("Cannot create folders inside protected host storage", "permission_denied");
   }

@@ -121,6 +121,7 @@ export function transformConversationLinkHref(
 ): string {
   const trimmed = rawValue.trim();
   if (!trimmed) return "";
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "";
 
   const controlStripped = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, "");
   if (!controlStripped) return "";
@@ -129,8 +130,8 @@ export function transformConversationLinkHref(
     return trimmed;
   }
 
-  // Block UNC / protocol-relative paths immediately.
-  if (trimmed.startsWith("//") || trimmed.startsWith("\\\\")) {
+  // Block UNC / protocol-relative paths immediately (including mixed slashes /\ and \/).
+  if (/^[\\/]{2}/.test(controlStripped)) {
     return "";
   }
 
@@ -170,6 +171,9 @@ export function transformConversationLinkHref(
 
   // 4. Leading "/" paths: distinguish app routes vs POSIX local file paths
   if (trimmed.startsWith("/")) {
+    if (trimmed.includes("\\")) {
+      return "";
+    }
     if (APP_ROUTE_PREFIX.test(trimmed)) {
       return defaultUrlTransform(trimmed);
     }
@@ -186,11 +190,11 @@ export function transformConversationLinkHref(
   }
 
   // 5. Relative file links in conversation messages (e.g. "report.html", "./copilot-cli/out.html#q7")
+  const { base, fragment } = splitUrlSuffix(trimmed);
+  const stripped = stripTrailingLineColumn(safeDecode(base));
+  const relativePath = normalizeRelativeSegments(stripped);
+  if (!relativePath) return "";
   if (workId) {
-    const { base, fragment } = splitUrlSuffix(trimmed);
-    const stripped = stripTrailingLineColumn(safeDecode(base));
-    const relativePath = normalizeRelativeSegments(stripped);
-    if (!relativePath) return "";
     const params = new URLSearchParams({ path: relativePath, open: "1" });
     if (lane) params.set("lane", lane);
     if (slotKey && slotKey !== lane) params.set("slotKey", slotKey);
@@ -212,11 +216,12 @@ export function transformConversationImageSrc(
   if (SAFE_INLINE_RASTER_DATA_IMAGE.test(trimmed)) {
     return trimmed;
   }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  const controlStripped = trimmed.replace(/[\u0000-\u001f\u007f\s]+/g, "");
   // Never auto-load external http(s) or protocol-relative images on render (prevents prompt-injection pixel exfiltration).
   if (
-    trimmed.startsWith("//") ||
-    trimmed.startsWith("\\\\") ||
-    /^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(trimmed) && !/^file:/i.test(trimmed)
+    /^[\\/]{2}/.test(controlStripped) ||
+    (/^[a-zA-Z][a-zA-Z0-9+.-]*:/i.test(controlStripped) && !/^file:/i.test(controlStripped))
   ) {
     return "";
   }

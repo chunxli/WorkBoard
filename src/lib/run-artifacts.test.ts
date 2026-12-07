@@ -159,7 +159,8 @@ describe("Run artifacts", () => {
     };
     const paths = await prepareWorkRunArtifacts(work, snapshot.runId, snapshot);
     await writeFile(paths.stdout, "Original stdout\n");
-    await mkdir(`${paths.diff}.tmp`);
+    await rm(paths.diff, { force: true });
+    await mkdir(paths.diff);
     await rm(paths.transcript);
     await mkdir(paths.transcript);
     const seal = vi.fn();

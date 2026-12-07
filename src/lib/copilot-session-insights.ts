@@ -1,5 +1,5 @@
 import { CopilotCompletionTracker, type CopilotCompletionSummary } from "@/lib/copilot-completion";
-import { readCompatibleCopilotSessionEvents } from "@/lib/copilot-session-compat";
+import { readCopilotSessionSnapshot } from "@/lib/copilot-session-compat";
 
 interface ModelUsageMetrics {
   requests: number;
@@ -24,6 +24,7 @@ export interface CopilotSessionInsights {
   eventCount: number;
   completion: CopilotCompletionSummary;
   usage: CopilotTokenUsage | null;
+  incompleteTail?: boolean;
 }
 
 function nonNegativeNumber(value: unknown): number {
@@ -77,7 +78,8 @@ function parseUsage(event: unknown): CopilotTokenUsage | null {
 
 export function analyzeCopilotSessionEvents(
   events: unknown[],
-  fromEvent = 0
+  fromEvent = 0,
+  incompleteTail = false
 ): CopilotSessionInsights {
   const tracker = new CopilotCompletionTracker();
   for (const event of events.slice(fromEvent)) {
@@ -87,16 +89,30 @@ export function analyzeCopilotSessionEvents(
   for (let index = events.length - 1; index >= 0 && !usage; index--) {
     usage = parseUsage(events[index]);
   }
-  return { eventCount: events.length, completion: tracker.finish(), usage };
+  const finished = tracker.finish();
+  const completion = incompleteTail
+    ? { ...finished, taskComplete: false, sessionIdle: false }
+    : finished;
+  return { eventCount: events.length, completion, usage, incompleteTail };
 }
 
 export async function readCopilotSessionInsights(
   sessionId: string,
   fromEvent = 0
 ): Promise<CopilotSessionInsights> {
+  let snapshot = await readCopilotSessionSnapshot(sessionId);
+  if (snapshot.incompleteTail) {
+    // Allow a brief flush window if the child process is still writing the final newline.
+    for (const delayMs of [50, 150]) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      snapshot = await readCopilotSessionSnapshot(sessionId);
+      if (!snapshot.incompleteTail) break;
+    }
+  }
   return analyzeCopilotSessionEvents(
-    await readCompatibleCopilotSessionEvents(sessionId),
-    fromEvent
+    snapshot.events,
+    fromEvent,
+    snapshot.incompleteTail
   );
 }
 

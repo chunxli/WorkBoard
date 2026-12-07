@@ -40,8 +40,9 @@ export function caseIqAuthenticationDirectory(): string {
   return path.join(getCaseIqStateRoot(), "authentication");
 }
 
-function operationFile(workId: string): string {
-  const name = createHash("sha256").update(workId).digest("hex");
+function operationFile(workId: string, sessionId?: string): string {
+  const key = sessionId ? `${workId}\0${sessionId}` : workId;
+  const name = createHash("sha256").update(key).digest("hex");
   return path.join(caseIqAuthenticationDirectory(), `${name}.json`);
 }
 
@@ -55,17 +56,93 @@ export async function readCaseIqAuthenticationJson(file: string): Promise<unknow
   if (!info.isFile() || info.isSymbolicLink() || info.size > MAX_BRIDGE_FILE_BYTES) {
     throw new Error("CaseIQ authentication metadata is not a bounded regular file.");
   }
-  return JSON.parse(await readFile(/* turbopackIgnore: true */ file, "utf8"));
+  let rawText: string;
+  try { rawText = await readFile(/* turbopackIgnore: true */ file, "utf8"); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+  return JSON.parse(rawText);
 }
 
-export async function readCaseIqAuthentication(workId: string): Promise<StoredCaseIqAuthentication | null> {
-  const value = await readCaseIqAuthenticationJson(operationFile(workId));
-  if (value === null) return null;
-  const operation = operationSchema.parse(value);
-  if (operation.workId !== workId || operation.hostname !== hostname()) {
-    throw new Error("CaseIQ authentication metadata belongs to another Work or host.");
+async function listCaseIqAuthenticationsForWork(workId: string): Promise<StoredCaseIqAuthentication[]> {
+  let files: string[];
+  try { files = await readdir(/* turbopackIgnore: true */ caseIqAuthenticationDirectory()); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return [];
+    throw error;
   }
-  return operation;
+  const legacyOwnerFileName = path.basename(operationFile(workId));
+  const matches: StoredCaseIqAuthentication[] = [];
+  for (const file of files.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))) {
+    let raw: unknown | null;
+    try {
+      raw = await readCaseIqAuthenticationJson(path.join(caseIqAuthenticationDirectory(), file));
+    } catch (error) {
+      if (file === legacyOwnerFileName) throw error;
+      continue;
+    }
+    if (raw === null) continue;
+    const parsed = operationSchema.safeParse(raw);
+    if (!parsed.success) {
+      const candidateWorkId =
+        typeof raw === "object" && raw !== null && "workId" in raw
+          ? (raw as { workId?: unknown }).workId
+          : null;
+      if (file === legacyOwnerFileName || candidateWorkId === workId) {
+        throw parsed.error;
+      }
+      continue;
+    }
+    const operation = parsed.data;
+    if (operation.workId !== workId) continue;
+    if (operation.hostname !== hostname()) {
+      throw new Error("CaseIQ authentication metadata belongs to another Work or host.");
+    }
+    matches.push(operation);
+  }
+  matches.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+  return matches;
+}
+
+export async function readCaseIqAuthentication(
+  workId: string,
+  sessionId?: string,
+): Promise<StoredCaseIqAuthentication | null> {
+  if (sessionId) {
+    const scopedValue = await readCaseIqAuthenticationJson(operationFile(workId, sessionId));
+    if (scopedValue !== null) {
+      const operation = operationSchema.parse(scopedValue);
+      if (operation.workId !== workId || operation.hostname !== hostname()) {
+        throw new Error("CaseIQ authentication metadata belongs to another Work or host.");
+      }
+      return operation;
+    }
+    const legacyValue = await readCaseIqAuthenticationJson(operationFile(workId));
+    if (legacyValue !== null) {
+      const legacy = operationSchema.parse(legacyValue);
+      if (legacy.workId !== workId || legacy.hostname !== hostname()) {
+        throw new Error("CaseIQ authentication metadata belongs to another Work or host.");
+      }
+      if (legacy.sessionId === sessionId) return legacy;
+    }
+    return null;
+  }
+
+  const legacyValue = await readCaseIqAuthenticationJson(operationFile(workId));
+  let legacyOp: StoredCaseIqAuthentication | null = null;
+  if (legacyValue !== null) {
+    legacyOp = operationSchema.parse(legacyValue);
+    if (legacyOp.workId !== workId || legacyOp.hostname !== hostname()) {
+      throw new Error("CaseIQ authentication metadata belongs to another Work or host.");
+    }
+  }
+  const all = await listCaseIqAuthenticationsForWork(workId);
+  const newest = all[0] ?? null;
+  if (legacyOp && (!newest || Date.parse(legacyOp.startedAt) >= Date.parse(newest.startedAt))) {
+    return legacyOp;
+  }
+  return newest;
 }
 
 async function readAuthenticationInvocation(operation: StoredCaseIqAuthentication) {
@@ -237,10 +314,25 @@ export async function readCaseIqNativeConnection(
 
 export async function writeCaseIqAuthentication(operation: StoredCaseIqAuthentication): Promise<void> {
   const value = operationSchema.parse(operation);
-  const file = operationFile(value.workId);
+  const file = operationFile(value.workId, value.sessionId);
   const temporary = `${file}.${randomUUID()}.tmp`;
   await writeFile(temporary, JSON.stringify(value), { flag: "wx", mode: 0o600 });
   await rename(temporary, file);
+  // Best-effort cleanup of a superseded legacy workId-only auth file for the same session.
+  const legacyFile = operationFile(value.workId);
+  if (legacyFile !== file) {
+    try {
+      const legacyRaw = await readCaseIqAuthenticationJson(legacyFile);
+      if (legacyRaw !== null) {
+        const parsed = operationSchema.safeParse(legacyRaw);
+        if (parsed.success && parsed.data.workId === value.workId && parsed.data.sessionId === value.sessionId) {
+          await rm(legacyFile, { force: true }).catch(() => {});
+        }
+      }
+    } catch {
+      // Ignore best-effort legacy cleanup errors.
+    }
+  }
 }
 
 const authenticationChecks = new Map<string, Promise<CaseIqAuthenticationOperation>>();
@@ -363,29 +455,63 @@ async function inspectCaseIqAuthenticationActivity(operation: StoredCaseIqAuthen
 }
 
 export async function caseIqAuthenticationBlockedReason(keys: readonly string[]): Promise<string | null> {
-  const works = keys.filter((key) => key.startsWith("work:")).map((key) => key.slice(5));
+  const works = new Set(keys.filter((key) => key.startsWith("work:")).map((key) => key.slice(5)));
   const sessions = new Set(keys.filter((key) => key.startsWith("session:")).map((key) => key.slice(8)));
-  const operations: StoredCaseIqAuthentication[] = [];
+  if (works.size === 0 && sessions.size === 0) return null;
+
+  let files: string[];
+  try { files = await readdir(/* turbopackIgnore: true */ caseIqAuthenticationDirectory()); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  }
+
+  // Compute exact expected filenames owned directly by the requested work/session keys so
+  // corrupt files belonging directly to this Work still fail closed, while corrupt files for
+  // unrelated Works do not block unrelated starts.
+  const directOwnerFiles = new Set<string>();
   for (const workId of works) {
-    const operation = await readCaseIqAuthentication(workId);
-    if (operation) operations.push(operation);
-  }
-  if (sessions.size) {
-    let files: string[];
-    try { files = await readdir(/* turbopackIgnore: true */ caseIqAuthenticationDirectory()); }
-    catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-      files = [];
-    }
-    for (const file of files.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))) {
-      const value = operationSchema.parse(await readCaseIqAuthenticationJson(path.join(caseIqAuthenticationDirectory(), file)));
-      if (sessions.has(value.sessionId)) {
-        if (value.hostname !== hostname()) throw new Error("Authentication session metadata belongs to another host.");
-        if (!operations.some((operation) => operation.id === value.id)) operations.push(value);
-      }
+    directOwnerFiles.add(path.basename(operationFile(workId)));
+    for (const sessionId of sessions) {
+      directOwnerFiles.add(path.basename(operationFile(workId, sessionId)));
     }
   }
-  for (const operation of operations) {
+
+  // Single directory scan; keep only the newest operation per (workId, sessionId) so superseded legacy files cannot block.
+  const newestByOwner = new Map<string, StoredCaseIqAuthentication>();
+  for (const file of files.filter((name) => /^[a-f0-9]{64}\.json$/.test(name))) {
+    const isDirectOwner = directOwnerFiles.has(file);
+    let raw: unknown | null;
+    try {
+      raw = await readCaseIqAuthenticationJson(path.join(caseIqAuthenticationDirectory(), file));
+    } catch (error) {
+      if (isDirectOwner) throw error;
+      continue;
+    }
+    if (raw === null) continue;
+    const parsed = operationSchema.safeParse(raw);
+    if (!parsed.success) {
+      const candidate = typeof raw === "object" && raw !== null ? (raw as { workId?: unknown; sessionId?: unknown }) : null;
+      const matchesRequested =
+        isDirectOwner ||
+        (typeof candidate?.workId === "string" && works.has(candidate.workId)) ||
+        (typeof candidate?.sessionId === "string" && sessions.has(candidate.sessionId));
+      if (matchesRequested) throw parsed.error;
+      continue;
+    }
+    const value = parsed.data;
+    if (!works.has(value.workId) && !sessions.has(value.sessionId)) continue;
+    if (value.hostname !== hostname()) {
+      throw new Error("Authentication session metadata belongs to another host.");
+    }
+    const ownerKey = `${value.workId}\0${value.sessionId}`;
+    const existing = newestByOwner.get(ownerKey);
+    if (!existing || Date.parse(value.startedAt) >= Date.parse(existing.startedAt)) {
+      newestByOwner.set(ownerKey, value);
+    }
+  }
+
+  for (const operation of newestByOwner.values()) {
     if ((await caseIqAuthenticationActivity(operation)).reserved) {
       return "Finish the SupportIQ authentication window before starting another Run or Follow Up in this Work/session.";
     }

@@ -94,6 +94,10 @@ describe("optional immediate file metadata for the directory browser", () => {
     expect((await list("1")).status).toBe(401);
 
     expect((await list("1", "\\\\attacker.example\\share")).status).toBe(400);
+    expect((await list("1", "\\/127.0.0.1/c$")).status).toBe(400);
+    expect((await list("1", "/\\127.0.0.1/c$")).status).toBe(400);
+    expect((await list("1", "\\\\?\\C:\\..\\UNC\\127.0.0.1\\c$")).status).toBe(400);
+    expect((await list("1", "\\/.\\pipe\\test")).status).toBe(400);
     expect((await list("1", path.join(process.cwd(), "data"))).status).toBe(403);
   });
 });

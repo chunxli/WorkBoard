@@ -71,6 +71,16 @@ describe("Copilot session compatibility", () => {
     const completed = await readCopilotSessionSnapshot(session.sessionId, session.baseDirectory);
     expect(completed.events).toHaveLength(2);
     expect(completed.incompleteTail).toBe(false);
+
+    const { analyzeCopilotSessionEvents } = await import("./copilot-session-insights");
+    const truncatedInsights = analyzeCopilotSessionEvents(
+      [{ type: "assistant.message", data: { content: "Earlier final output" } }, { type: "session.task_complete" }],
+      0,
+      true,
+    );
+    expect(truncatedInsights.incompleteTail).toBe(true);
+    expect(truncatedInsights.completion.taskComplete).toBe(false);
+    expect(truncatedInsights.completion.sessionIdle).toBe(false);
   });
 
   it("accepts a complete final record without a newline but rejects corrupt interior records", async () => {

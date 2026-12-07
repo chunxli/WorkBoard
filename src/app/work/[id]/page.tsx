@@ -451,7 +451,7 @@ export default async function WorkDetailPage({
       /> },
         ...(firstCaseIqSessionId || work.defaultEngine === "CASEIQ" || work.runs.some((run) => run.providerId === "caseiq") || panel === "mcp" ? [{
           id: "mcp", label: "MCP configuration", content: <CaseIqMcpConfiguration workId={work.id}
-            initialSessionId={firstCaseIqSessionId ?? sessionId ?? work.runs.find((run) => run.engine === "CASEIQ" && run.providerId === "caseiq")?.copilotSessionId ?? null} />,
+            initialSessionId={sessionId ?? firstCaseIqSessionId ?? work.runs.find((run) => run.engine === "CASEIQ" && run.providerId === "caseiq")?.copilotSessionId ?? null} />,
         }] : []),
         ...(work.runs.some((run) => run.providerId === "caseiq" && run.engine !== "CASEIQ") ? [{
           id: "caseiq", label: "CaseIQ Terminal (legacy)", content: <CaseIqWorkPanel workId={work.id}

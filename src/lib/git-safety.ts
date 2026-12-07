@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
-import { mkdir, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
+import { buildMinimalGitEnvironment, inspectRepoLocalGitSafetyEnv, resolveGitExecutable } from "@/lib/git-env";
 import { resolveRepoWorkdir } from "@/lib/repo-workdir";
+import { ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
 import type { Repo } from "@/generated/prisma/client";
 
 export { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
@@ -11,12 +12,18 @@ export { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env"
 function runGit(
   args: string[],
   cwd: string,
-  envOverrides?: Record<string, string | undefined>
+  envOverrides?: Record<string, string | undefined>,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       resolveGitExecutable(),
-      ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`, ...args],
+      [
+        "-c", "core.fsmonitor=false",
+        "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+        "-c", "submodule.recurse=false",
+        "-c", "fetch.recurseSubmodules=no",
+        ...args,
+      ],
       {
         cwd,
         env: buildMinimalGitEnvironment(envOverrides),
@@ -35,7 +42,8 @@ function runGit(
 /** Creates and checks out a fresh branch off the given base ref (the repo's default branch) so a run never edits it directly. */
 export async function createSafeBranch(repoPath: string, runId: string, baseRef: string): Promise<string> {
   const branchName = `codeboard/run-${runId}`;
-  const result = await runGit(["checkout", "-b", branchName, baseRef, "--"], repoPath);
+  const safetyEnv = await inspectRepoLocalGitSafetyEnv(repoPath);
+  const result = await runGit(["checkout", "-b", branchName, baseRef, "--"], repoPath, safetyEnv);
   if (result.code !== 0) {
     throw new Error(`Failed to create branch ${branchName}: ${result.stderr}`);
   }
@@ -62,12 +70,13 @@ export async function getBranchDiff(repoPath: string, fromRef: string, toRef: st
 /** Captures committed, staged, unstaged, and untracked changes relative to a base commit. */
 export async function getWorktreeDiff(repoPath: string, baseRef: string | null): Promise<string> {
   if (!(await isGitRepo(repoPath))) return "";
-  const tracked = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--binary", baseRef ?? "HEAD", "--"], repoPath);
-  const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "-z"], repoPath);
+  const safetyEnv = await inspectRepoLocalGitSafetyEnv(repoPath);
+  const tracked = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--binary", baseRef ?? "HEAD", "--"], repoPath, safetyEnv);
+  const untracked = await runGit(["ls-files", "--others", "--exclude-standard", "-z"], repoPath, safetyEnv);
   const sections = [tracked.stdout];
 
   for (const relativePath of untracked.stdout.split("\0").filter(Boolean)) {
-    const patch = await runGit(["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--", "/dev/null", relativePath], repoPath);
+    const patch = await runGit(["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--", "/dev/null", relativePath], repoPath, safetyEnv);
     if (patch.stdout) sections.push(patch.stdout);
   }
 
@@ -78,17 +87,18 @@ export async function getWorktreeDiff(repoPath: string, baseRef: string | null):
 export async function captureWorktreeTree(repoPath: string): Promise<string | null> {
   if (!(await isGitRepo(repoPath))) return null;
   const temporaryDirectory = path.join(repoPath, ".workboard", "tmp");
-  await mkdir(temporaryDirectory, { recursive: true });
+  await ensureSafeWorkboardDirectory(temporaryDirectory);
   const temporaryIndex = path.join(temporaryDirectory, `git-index-${randomUUID()}`);
-  const env = { GIT_INDEX_FILE: temporaryIndex };
 
   try {
+    const safetyEnv = await inspectRepoLocalGitSafetyEnv(repoPath);
+    const env = { ...safetyEnv, GIT_INDEX_FILE: temporaryIndex };
     const empty = await runGit(["read-tree", "--empty"], repoPath, env);
     if (empty.code !== 0) throw new Error(empty.stderr || "Failed to initialize Git snapshot");
     const add = await runGit(
       ["add", "-A", "--", ".", ":(exclude).workboard", ":(exclude).workboard/**"],
       repoPath,
-      env
+      env,
     );
     if (add.code !== 0) throw new Error(add.stderr || "Failed to capture Git snapshot");
     const tree = await runGit(["write-tree"], repoPath, env);

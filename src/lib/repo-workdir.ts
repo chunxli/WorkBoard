@@ -2,23 +2,44 @@ import { spawn } from "node:child_process";
 import { mkdir, access } from "node:fs/promises";
 import path from "node:path";
 import type { Repo } from "@/generated/prisma/client";
-import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
-import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
-import { isAllowedGitRemoteUrl, isValidGitBranchName } from "@/lib/resource-input";
+import { buildMinimalGitEnvironment, inspectRepoLocalGitSafetyEnv, resolveGitExecutable } from "@/lib/git-env";
+import { withPinnedGitRemote } from "@/lib/git-remote-guard";
+import { isDisallowedUncPath, isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
+import {
+  isAllowedGitRemoteUrl,
+  isValidGitBranchName,
+} from "@/lib/resource-input";
+import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
 
 export const CLONE_ROOT = path.join(process.cwd(), "data", "repos");
 
-function run(cmd: string, args: string[], cwd: string): Promise<{ code: number | null; stderr: string }> {
+function run(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  envOverrides?: Record<string, string | undefined>,
+): Promise<{ code: number | null; stderr: string }> {
   return new Promise((resolve, reject) => {
     const isGit = cmd === "git";
     const finalCmd = isGit ? resolveGitExecutable() : cmd;
+    const redirectArgs =
+      isGit && process.env.WORKBOARD_ALLOW_PRIVATE_GIT_REMOTES !== "true"
+        ? ["-c", "http.followRedirects=false"]
+        : [];
     const finalArgs = isGit
-      ? ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`, ...args]
+      ? [
+          ...redirectArgs,
+          "-c", "core.fsmonitor=false",
+          "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+          "-c", "submodule.recurse=false",
+          "-c", "fetch.recurseSubmodules=no",
+          ...args,
+        ]
       : args;
     const child = spawn(finalCmd, finalArgs, {
       cwd,
       windowsHide: true,
-      env: buildMinimalGitEnvironment(),
+      env: buildMinimalGitEnvironment(envOverrides),
     });
     let stderr = "";
     child.stderr.on("data", (d) => (stderr += d.toString()));
@@ -60,17 +81,21 @@ export async function resolveRepoWorkdir(repo: Repo): Promise<string> {
     if (isDisallowedUncPath(repo.location)) {
       throw new Error("UNC network repository paths are disabled by default");
     }
-    if (isProtectedHostSecretPath(repo.location)) {
+    const normalizedLocation = stripWin32DevicePrefix(repo.location);
+    if (isDisallowedUncPath(normalizedLocation)) {
+      throw new Error("UNC network repository paths are disabled by default");
+    }
+    if (isProtectedHostSecretPath(normalizedLocation)) {
       throw new Error("Protected host secret directories cannot be used as a repository");
     }
-    if (!(await pathExists(repo.location))) {
-      throw new Error(`Local repo path does not exist: ${repo.location}`);
+    if (!(await pathExists(normalizedLocation))) {
+      throw new Error(`Local repo path does not exist: ${normalizedLocation}`);
     }
-    return repo.location;
+    return normalizedLocation;
   }
 
   if (!isAllowedGitRemoteUrl(repo.location)) {
-    throw new Error("Repository URL must use https://, http://, ssh://, or git@host:path");
+    throw new Error("Repository URL must use a public https://, ssh://, or git@host:path remote without credentials");
   }
 
   await mkdir(CLONE_ROOT, { recursive: true });
@@ -80,12 +105,17 @@ export async function resolveRepoWorkdir(repo: Repo): Promise<string> {
     return workdir;
   }
 
-  const clone = await run(
-    "git",
-    ["clone", "--branch", repo.defaultBranch, "--", repo.location, workdir],
-    CLONE_ROOT,
+  const clone = await withPinnedGitRemote(repo.location, ({ extraGitArgs, extraGitEnv }) =>
+    run(
+      "git",
+      [...extraGitArgs, "clone", "--branch", repo.defaultBranch, "--", repo.location, workdir],
+      CLONE_ROOT,
+      extraGitEnv,
+    ),
   );
-  if (clone.code !== 0) throw new Error(`git clone failed: ${clone.stderr}`);
+  if (clone.code !== 0) {
+    throw new Error(`git clone failed: ${redactSensitiveToolOutput(clone.stderr).slice(0, 300)}`);
+  }
   return workdir;
 }
 
@@ -100,23 +130,31 @@ export async function syncRepoToDefaultBranch(repo: Repo, workdir: string): Prom
   }
 
   if (repo.sourceType === "LOCAL_PATH") {
-    const checkout = await run("git", ["checkout", repo.defaultBranch, "--"], workdir);
+    const safetyEnv = await inspectRepoLocalGitSafetyEnv(workdir);
+    const checkout = await run("git", ["checkout", repo.defaultBranch, "--"], workdir, safetyEnv);
     if (checkout.code !== 0) {
-      throw new Error(`git checkout ${repo.defaultBranch} failed: ${checkout.stderr}`);
+      throw new Error(`git checkout ${repo.defaultBranch} failed: ${redactSensitiveToolOutput(checkout.stderr)}`);
     }
-    const pull = await run("git", ["pull", "--ff-only", "--", "origin", repo.defaultBranch], workdir);
-    if (pull.code !== 0) throw new Error(`git pull failed: ${pull.stderr}`);
+    const pull = await run("git", ["pull", "--ff-only", "--", "origin", repo.defaultBranch], workdir, safetyEnv);
+    if (pull.code !== 0) throw new Error(`git pull failed: ${redactSensitiveToolOutput(pull.stderr)}`);
     return;
   }
 
-  const fetch = await run("git", ["fetch", "--all", "--prune"], workdir);
-  if (fetch.code !== 0) throw new Error(`git fetch failed: ${fetch.stderr}`);
+  if (!isAllowedGitRemoteUrl(repo.location)) {
+    throw new Error("Repository URL must use a public https://, ssh://, or git@host:path remote without credentials");
+  }
+  const safetyEnv = await inspectRepoLocalGitSafetyEnv(workdir);
+  const fetch = await withPinnedGitRemote(repo.location, ({ extraGitArgs, extraGitEnv }) =>
+    run("git", [...extraGitArgs, "fetch", "--prune", "origin"], workdir, { ...safetyEnv, ...extraGitEnv }),
+  );
+  if (fetch.code !== 0) throw new Error(`git fetch failed: ${redactSensitiveToolOutput(fetch.stderr).slice(0, 300)}`);
   // -B (re)creates the local default branch pointed at its remote tip, discarding any
   // leftover safe branch a previous run left checked out.
   const reset = await run(
     "git",
     ["checkout", "-B", repo.defaultBranch, `origin/${repo.defaultBranch}`, "--"],
     workdir,
+    safetyEnv,
   );
-  if (reset.code !== 0) throw new Error(`git checkout ${repo.defaultBranch} failed: ${reset.stderr}`);
+  if (reset.code !== 0) throw new Error(`git checkout ${repo.defaultBranch} failed: ${redactSensitiveToolOutput(reset.stderr)}`);
 }

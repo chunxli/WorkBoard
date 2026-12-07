@@ -14,6 +14,9 @@ import {
   type RunPermissionMode,
   type RunOutputFormat,
 } from "@/lib/copilot-runner";
+import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
+import { adaptContextTierForModel, adaptReasoningEffortForModel } from "@/lib/copilot-model-catalog";
+import { getCachedCopilotModelCatalog } from "@/lib/copilot-models";
 import type { RunTrigger } from "@/generated/prisma/client";
 import {
   finalizeWorkRunArtifacts,
@@ -163,6 +166,9 @@ export async function executeRun(runId: string): Promise<void> {
     }
 
     const permissionMode: RunPermissionMode = task.permissionMode === "full" ? "full" : "default";
+    const cachedCatalog = getCachedCopilotModelCatalog();
+    const effectiveContextTier = adaptContextTierForModel(cachedCatalog, model, contextTier).contextTier || null;
+    const effectiveReasoningEffort = adaptReasoningEffortForModel(cachedCatalog, model, reasoningEffort).effort || null;
 
     const result = await startCopilotRun({
       runId: run.id,
@@ -172,8 +178,8 @@ export async function executeRun(runId: string): Promise<void> {
       agent: task.agent,
       model,
       fallbackModel: task.fallbackModel,
-      contextTier,
-      reasoningEffort,
+      contextTier: effectiveContextTier,
+      reasoningEffort: effectiveReasoningEffort,
       permissionMode,
       outputFormat,
       timeoutSeconds,
@@ -335,6 +341,8 @@ async function finalizeAutomationRunUnlocked(
     runId: run.id,
     beforeGitTree: snapshot.gitBeforeTree,
   }).catch(() => ({ afterGitTree: null, diff: "" }));
+  const safeErrorMessage = errorMessage ? redactSensitiveToolOutput(errorMessage) : null;
+  const safeFinalOutput = finalOutput ? redactSensitiveToolOutput(finalOutput) : null;
   const finishedAt = new Date();
   await finalizeWorkRunArtifacts({
     paths,
@@ -342,10 +350,10 @@ async function finalizeAutomationRunUnlocked(
       ...snapshot,
       status,
       finishedAt: finishedAt.toISOString(),
-      errorMessage,
+      errorMessage: safeErrorMessage,
       gitAfterTree: sourceDiff.afterGitTree,
     },
-    finalOutput,
+    finalOutput: safeFinalOutput,
     diff: sourceDiff.diff,
   });
   const finalCommit = await getHeadCommit(executionPath).catch(() => null);
@@ -354,8 +362,8 @@ async function finalizeAutomationRunUnlocked(
     data: {
       status,
       finalCommit,
-      finalOutput,
-      errorMessage,
+      finalOutput: safeFinalOutput,
+      errorMessage: safeErrorMessage,
       outputDir: paths.outputDirectory,
       logPath: paths.stdout,
       finishedAt,

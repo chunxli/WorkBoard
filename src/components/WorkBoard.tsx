@@ -1010,15 +1010,17 @@ export default function WorkBoard({
               {submitting === "terminal" ? "Creating & opening..." : "Create & Open Terminal"}
             </button>
           )}
-          <button
-            type="submit"
-            value="create"
-            disabled={submitting !== null || copyingFolder}
-            className="order-1 flex items-center gap-2 rounded-md border border-neutral-700 bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-neutral-300 hover:border-neutral-600 hover:bg-neutral-800 hover:text-white disabled:opacity-50"
-          >
-            <Plus size={15} aria-hidden="true" />
-            {submitting === "create" ? "Creating..." : "Create only"}
-          </button>
+          {!isMultiSessionLaunch && (
+            <button
+              type="submit"
+              value="create"
+              disabled={submitting !== null || copyingFolder}
+              className="order-1 flex items-center gap-2 rounded-md border border-neutral-700 bg-neutral-900 px-4 py-2.5 text-sm font-semibold text-neutral-300 hover:border-neutral-600 hover:bg-neutral-800 hover:text-white disabled:opacity-50"
+            >
+              <Plus size={15} aria-hidden="true" />
+              {submitting === "create" ? "Creating..." : "Create only"}
+            </button>
+          )}
         </div>
       </form>
 

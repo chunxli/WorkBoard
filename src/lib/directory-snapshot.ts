@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import {
   lstat,
-  mkdir,
   readFile,
   readdir,
   readlink,
@@ -13,6 +12,7 @@ import {
 import path from "node:path";
 import { createTwoFilesPatch } from "diff";
 import { isPrivateRuntimePath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
+import { assertNotSymlinkFile, ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
 
 const TEXT_CAPTURE_LIMIT = 1024 * 1024;
 const IGNORED_DIRECTORY_NAMES = new Set([
@@ -229,11 +229,16 @@ export async function writeDirectorySnapshot(
   filePath: string,
   snapshot: DirectorySnapshot
 ): Promise<void> {
-  await mkdir(path.dirname(filePath), { recursive: true });
-  const temporaryPath = `${filePath}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(snapshot)}\n`, "utf8");
-  await rm(filePath, { force: true });
-  await rename(temporaryPath, filePath);
+  await ensureSafeWorkboardDirectory(path.dirname(filePath));
+  await assertNotSymlinkFile(filePath);
+  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(temporaryPath, `${JSON.stringify(snapshot)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    await rename(temporaryPath, filePath);
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export async function readDirectorySnapshot(filePath: string): Promise<DirectorySnapshot> {

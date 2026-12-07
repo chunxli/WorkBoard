@@ -200,7 +200,16 @@ async function finalizeInterruptedRun(run: InterruptedRun, errorMessage: string,
     } catch (error) {
       console.warn("[Work Board] Could not write recovery artifacts.", run.id, error instanceof Error ? error.name : error);
     }
-    if (!caseIq) await prisma.work.update({ where: { id: run.work.id }, data: { status: "ACTIVE" } });
+    if (!caseIq) {
+      await prisma.work.updateMany({
+        where: {
+          id: run.work.id,
+          status: { not: "ARCHIVED" },
+          runs: { none: { id: { not: run.id }, status: { in: ["PENDING", "RUNNING"] } } },
+        },
+        data: { status: "ACTIVE" },
+      });
+    }
   }
   await saveOutcome(errorMessage);
 }

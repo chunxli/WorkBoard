@@ -272,6 +272,7 @@ export async function runBackground(action, options = {}) {
       throw new Error(`Port ${port} is already in use by an unmanaged process. Stop it from its original owner; Work Board will not adopt or kill it.`);
     }
     if (!login && !options.skipBuild) {
+      options.onPhase?.("building");
       output.log("[Work Board] Generating Prisma client...");
       run(process.execPath, [prismaBin, "generate"], environment);
       output.log("[Work Board] Applying database migrations...");
@@ -279,14 +280,23 @@ export async function runBackground(action, options = {}) {
       output.log("[Work Board] Building release...");
       run(process.execPath, [nextBin, "build"], environment);
     }
+    options.onPhase?.("starting");
     if (!existsSync(path.join(root, resolveNextDistDir(environment.WORKBOARD_NEXT_DIST_DIR ?? ""), "BUILD_ID")) || !existsSync(nextBin)) {
       throw new Error("No prepared Work Board Release found. Run npm run background:start explicitly to prepare it; login startup never builds or migrates.");
     }
     const tracing = await protectRuntimeTraces(root, environment);
     output.log(`[Work Board] Checked ${tracing.traces} deployment traces; removed ${tracing.removedPrivateReferences} host-private references.`);
     ensurePrivateDirectory(dataDir);
-    for (const secretFile of [".env", "dev.db", "dev.db-wal", "dev.db-shm"]) {
-      ensurePrivateFilePermissions(path.join(root, secretFile));
+    ensurePrivateFilePermissions(path.join(root, ".env"));
+    const rawDatabaseUrl = String(environment.DATABASE_URL ?? "file:./dev.db").trim();
+    if (rawDatabaseUrl.toLowerCase().startsWith("file:")) {
+      const filePart = rawDatabaseUrl.slice("file:".length).split("?")[0]?.trim();
+      if (filePart && filePart !== ":memory:") {
+        const dbPath = path.isAbsolute(filePart) ? path.resolve(filePart) : path.resolve(root, filePart);
+        for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+          ensurePrivateFilePermissions(candidate);
+        }
+      }
     }
     assertSafePath(stdoutLog);
     assertSafePath(stderrLog);
@@ -430,7 +440,13 @@ export async function runBackground(action, options = {}) {
       if (failures.length) throw new Error(failures.join("\n"));
       return null;
     }
-    if (action === "restart") await stopProcess(assertOwner);
+    if (action === "restart") {
+      options.onPhase?.("stopping");
+      await stopProcess(assertOwner);
+      if (typeof options.afterStop === "function") {
+        await options.afterStop();
+      }
+    }
     return start(assertOwner, action === "login");
   });
   if (result) {

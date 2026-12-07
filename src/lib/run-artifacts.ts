@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
-import { appendFile, copyFile, lstat, mkdir, open, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, copyFile, lstat, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 import { redactSensitiveToolOutput, serializeRedactedSessionEvent } from "@/lib/secret-redaction";
+import { assertNotSymlinkFile, ensureSafeWorkboardDirectory } from "@/lib/workboard-acl";
 import type { WorkAttachment } from "@/lib/work-attachment-types";
 
 const RUN_LOG_TAIL_BYTES = 512 * 1024;
@@ -215,9 +216,16 @@ export async function readRunDiffPreview(
 }
 
 async function writeAtomic(filePath: string, content: string): Promise<void> {
-  const temporaryPath = `${filePath}.tmp`;
-  await writeFile(temporaryPath, content, "utf8");
-  await rename(temporaryPath, filePath);
+  await ensureSafeWorkboardDirectory(path.dirname(filePath));
+  await assertNotSymlinkFile(filePath);
+  const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
+  await writeFile(temporaryPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  try {
+    await rename(temporaryPath, filePath);
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 export async function writeRunSnapshot(filePath: string, snapshot: WorkRunSnapshot): Promise<void> {
@@ -253,7 +261,8 @@ export async function appendWorkRunSteeringArtifact(
 ): Promise<void> {
   const previous = steeringArtifactQueues.get(paths.steering) ?? Promise.resolve();
   const operation = previous.catch(() => {}).then(async () => {
-    await mkdir(paths.outputDirectory, { recursive: true });
+    await ensureSafeWorkboardDirectory(paths.outputDirectory);
+    await assertNotSymlinkFile(paths.steering);
     const existing = await readFile(paths.steering, "utf8").catch(() => "");
     if (existing.split(/\r?\n/).some((line) => {
       if (!line) return false;
@@ -263,7 +272,7 @@ export async function appendWorkRunSteeringArtifact(
         return false;
       }
     })) return;
-    await appendFile(paths.steering, `${JSON.stringify(message)}\n`, "utf8");
+    await appendFile(paths.steering, `${JSON.stringify(message)}\n`, { encoding: "utf8", mode: 0o600 });
   });
   steeringArtifactQueues.set(paths.steering, operation);
   try {
@@ -289,12 +298,19 @@ export async function prepareRunArtifacts(
   paths: RunArtifactPaths,
   snapshot: WorkRunSnapshot
 ): Promise<void> {
-  await mkdir(paths.outputDirectory, { recursive: true });
+  await ensureSafeWorkboardDirectory(paths.outputDirectory);
   await Promise.all([
-    writeFile(paths.stdout, "", "utf8"),
-    writeFile(paths.stderr, "", "utf8"),
-    writeFile(paths.transcript, "", "utf8"),
-    writeFile(paths.diff, "", "utf8"),
+    assertNotSymlinkFile(paths.stdout),
+    assertNotSymlinkFile(paths.stderr),
+    assertNotSymlinkFile(paths.transcript),
+    assertNotSymlinkFile(paths.diff),
+    assertNotSymlinkFile(paths.snapshot),
+  ]);
+  await Promise.all([
+    writeFile(paths.stdout, "", { encoding: "utf8", mode: 0o600 }),
+    writeFile(paths.stderr, "", { encoding: "utf8", mode: 0o600 }),
+    writeFile(paths.transcript, "", { encoding: "utf8", mode: 0o600 }),
+    writeFile(paths.diff, "", { encoding: "utf8", mode: 0o600 }),
     writeRunSnapshot(paths.snapshot, snapshot),
   ]);
 }
@@ -306,18 +322,26 @@ export async function finalizeWorkRunArtifacts(options: {
   diff: string;
   seal?: (digests: FinalRunArtifactDigests) => Promise<void>;
 }): Promise<void> {
-  const { paths, snapshot } = options;
+  const { paths } = options;
+  const snapshot: WorkRunSnapshot = options.snapshot.errorMessage
+    ? { ...options.snapshot, errorMessage: redactSensitiveToolOutput(options.snapshot.errorMessage) }
+    : options.snapshot;
   const scrubbedFinalOutput = options.finalOutput ? redactSensitiveToolOutput(options.finalOutput) : null;
   const result = scrubbedFinalOutput?.trim()
     ? `${scrubbedFinalOutput.trim()}\n`
     : snapshot.status === "UNKNOWN"
       ? `# Terminal state unknown\n\n${snapshot.errorMessage ?? "The Terminal state could not be confirmed."}\n`
     : snapshot.errorMessage
-      ? `# Run failed\n\n${redactSensitiveToolOutput(snapshot.errorMessage)}\n`
+      ? `# Run failed\n\n${snapshot.errorMessage}\n`
       : `# Run finished\n\nNo final assistant response was captured.\n`;
 
   const diffWrite = writeAtomic(paths.diff, options.diff);
-  const transcriptWrite = copyFile(paths.stdout, paths.transcript);
+  const transcriptWrite = (async () => {
+    await ensureSafeWorkboardDirectory(paths.outputDirectory);
+    await assertNotSymlinkFile(paths.stdout);
+    await assertNotSymlinkFile(paths.transcript);
+    await copyFile(paths.stdout, paths.transcript);
+  })();
   if (options.seal) {
     const [diff, transcript] = await Promise.allSettled([diffWrite, transcriptWrite]);
     const warnings = [...(snapshot.artifactWarnings ?? [])];

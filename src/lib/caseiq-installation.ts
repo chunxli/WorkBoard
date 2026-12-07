@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
+import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 import { CaseIqIntegrationError } from "@/lib/caseiq-errors";
 import { CASEIQ_WEB_LIMITATION, type CaseIqStatus } from "@/lib/caseiq-options";
 import { getCaseIqStateRoot } from "@/lib/native-runtime-paths";
@@ -91,9 +92,14 @@ export async function readCaseIqRegistration(): Promise<CaseIqRegistration> {
 }
 
 async function command(name: string): Promise<string | null> {
+  const system32 = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
   try {
-    const result = await executeFile("where.exe", [name], { windowsHide: true, timeout: 10_000 });
-    return result.stdout.trim().split(/\r?\n/)[0] || null;
+    const result = await executeFile(path.join(system32, "where.exe"), [name], {
+      cwd: system32,
+      windowsHide: true,
+      timeout: 10_000,
+    });
+    return result.stdout.trim().split(/\r?\n/).find((line) => path.isAbsolute(line.trim()))?.trim() || null;
   } catch (error) {
     if (error instanceof Error && "code" in error && (error.code === 1 || error.code === "ENOENT")) return null;
     throw error;
@@ -139,9 +145,16 @@ async function committedPackIds(root: string, sourceCommit: string): Promise<rea
   const key = `${process.platform === "win32" ? resolvedRoot.toLowerCase() : resolvedRoot}\0${sourceCommit}`;
   let entry = committedPackIndex;
   if (!entry || entry.key !== key) {
-    const ids = executeFile("git", ["-C", root, "--no-pager", "ls-tree", "-r", "-z", "--name-only", sourceCommit, "--", "support-packs"], {
-      windowsHide: true, timeout: 10_000, maxBuffer: 8 * 1024 * 1024,
-    }).then(({ stdout }) => Object.freeze(stdout.split("\0").flatMap((file) => {
+    const ids = executeFile(
+      resolveGitExecutable(),
+      ["-c", "core.fsmonitor=false", "-C", root, "--no-pager", "ls-tree", "-r", "-z", "--name-only", sourceCommit, "--", "support-packs"],
+      {
+        env: buildMinimalGitEnvironment(),
+        windowsHide: true,
+        timeout: 10_000,
+        maxBuffer: 8 * 1024 * 1024,
+      },
+    ).then(({ stdout }) => Object.freeze(stdout.split("\0").flatMap((file) => {
       const match = /^support-packs\/([a-z0-9][a-z0-9._-]{0,99})\/pack\.yaml$/.exec(file);
       return match ? [match[1]] : [];
     })));
@@ -197,9 +210,15 @@ async function inspectCaseIqInstallation(registration: CaseIqRegistration): Prom
   const launcherPath = path.join(canonicalRoot, "caseiq.ps1");
   const source = await readFile(/* turbopackIgnore: true */ launcherPath);
   const launcherSha256 = createHash("sha256").update(source).digest("hex");
-  const git = async (...args: string[]) => (await executeFile("git", ["-C", canonicalRoot, ...args], {
-    windowsHide: true, timeout: 10_000,
-  })).stdout.trim();
+  const git = async (...args: string[]) => (await executeFile(
+    resolveGitExecutable(),
+    ["-c", "core.fsmonitor=false", "-C", canonicalRoot, ...args],
+    {
+      env: buildMinimalGitEnvironment(),
+      windowsHide: true,
+      timeout: 10_000,
+    },
+  )).stdout.trim();
   const [commit, branch, dirty] = await Promise.all([
     git("rev-parse", "HEAD"), git("branch", "--show-current"), git("status", "--porcelain", "--untracked-files=no"),
   ]);

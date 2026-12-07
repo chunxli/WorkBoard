@@ -11,6 +11,7 @@ import {
 import { nativeSessionBindingHome } from "@/lib/native-session-bindings";
 import { caseIqAuthenticationBlockedReason } from "@/lib/caseiq-authentication-state";
 import { withRunStartLock } from "@/lib/run-start-lock";
+import { findWorkSessionSlotBySessionId } from "@/lib/work-session-pair";
 import {
   caseIqMcpAutomaticMode, caseIqMcpConfigurationServers, caseIqToolPermissionsDirectory,
   readCaseIqMcpConfiguration, requestedMcpTools, writeCaseIqMcpConfiguration,
@@ -33,9 +34,11 @@ async function inspectMcpPermissions(
     }
     return { serverName, autoApprove: caseIqMcpAutomaticMode(configuration, serverName), tools: [...tools.values()] };
   });
+  const slot = findWorkSessionSlotBySessionId(work, binding.sessionId);
+  const authKeys = slot ? [`session:${binding.sessionId}`] : [`work:${workId}`, `session:${binding.sessionId}`];
   const blockedReason = !local ? "Change tool approvals on the Work's local Windows host."
     : work.status === "ARCHIVED" ? "Restore this Work before changing tool approvals."
-      : await caseIqAuthenticationBlockedReason([`work:${workId}`, `session:${binding.sessionId}`])
+      : await caseIqAuthenticationBlockedReason(authKeys)
         ?? ((await activeCaseIqWorkReason(workId, binding.sessionId, run.id, work))
           ? "Wait for this Work's Runs and queued messages to finish before changing tool approvals." : null);
   const status = caseIqMcpPermissionStatusSchema.parse({
@@ -105,7 +108,11 @@ async function updateCaseIqMcpPermissions(
   userId: string, workId: string, runId: string, decision: CaseIqMcpPermissionDecision,
 ) {
   const owner = await resolveCaseIqSessionOwner(userId, workId, runId);
-  return withRunStartLock([`work:${workId}`, `session:${owner.binding.sessionId}`], async () => {
+  const slot = findWorkSessionSlotBySessionId(owner.work, owner.binding.sessionId);
+  const lockKeys = slot
+    ? [`paired:${workId}:${slot.slotKey}`, `session:${owner.binding.sessionId}`]
+    : [`work:${workId}`, `session:${owner.binding.sessionId}`];
+  return withRunStartLock(lockKeys, async () => {
     const { configuration, status } = await inspectMcpPermissions(userId, workId, runId, true);
     if (status.sessionId !== owner.binding.sessionId) {
       throw new CaseIqIntegrationError("The CaseIQ session changed. Refresh tool approvals before deciding.", 409);
@@ -147,5 +154,5 @@ async function updateCaseIqMcpPermissions(
       { ...current, approvedTools: [...tools].sort() },
     ] });
     return getCaseIqMcpPermissionStatus(userId, workId, runId, true);
-  });
+  }, { checkWorkAuthentication: !slot });
 }

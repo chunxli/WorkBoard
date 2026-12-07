@@ -11,7 +11,10 @@ const mocks = vi.hoisted(() => ({
   prepareLaunch: vi.fn(), authorizeLaunch: vi.fn(), persistPrelaunchCancellation: vi.fn(), sealCompletion: vi.fn(),
 }));
 vi.mock("@/lib/prisma", () => {
-  const tx = { run: { updateMany: mocks.settle }, work: { updateMany: mocks.workProjection } };
+  const tx = {
+    run: { updateMany: mocks.settle, update: mocks.update },
+    work: { updateMany: mocks.workProjection, update: mocks.workUpdate },
+  };
   return { prisma: {
     run: { findUniqueOrThrow: mocks.find, findUnique: mocks.current, updateMany: mocks.claim, update: mocks.update, count: mocks.count },
     work: { update: mocks.workUpdate, updateMany: mocks.workProjection },

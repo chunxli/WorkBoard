@@ -269,7 +269,10 @@ describe("Entra allowlist, Host-spoof protection, and secret file boundaries", (
     expect(gitEnv.DATABASE_URL).toBeUndefined();
     expect(gitEnv.SUPPORTIQ_CLIENT_ID).toBeUndefined();
     expect(gitEnv.GIT_TERMINAL_PROMPT).toBe("0");
-    expect(gitEnv.GIT_ALLOW_PROTOCOL).toBe("http:https:ssh");
+    expect(gitEnv.GIT_ALLOW_PROTOCOL).toBe("https:ssh");
+    expect(
+      buildMinimalGitEnvironment({}, { NODE_ENV: "test", WORKBOARD_ALLOW_INSECURE_HTTP_GIT: "true" }).GIT_ALLOW_PROTOCOL,
+    ).toBe("http:https:ssh");
 
     const workspace = await mkdtemp(path.join(os.tmpdir(), "wb-sdk-boundary-"));
     try {
@@ -355,12 +358,12 @@ describe("Entra allowlist, Host-spoof protection, and secret file boundaries", (
         enforceWorkspaceBoundary: true,
       });
 
-      // Normal in-workspace shell and relative read stay automatic (zero UX friction).
+      // Safe read-only in-workspace directory listing and relative read stay automatic (zero UX friction).
       expect(
         await runtime.onPermissionRequest(
           {
             kind: "shell",
-            fullCommandText: "npm test",
+            fullCommandText: "ls -la src",
             resolvedWorkingDirectory: workspace,
             possiblePaths: [],
             possibleUrls: [],
@@ -376,8 +379,56 @@ describe("Entra allowlist, Host-spoof protection, and secret file boundaries", (
         ),
       ).toEqual({ kind: "approve-once" });
 
-      // Out-of-workspace shell, curl/possibleUrls, sandboxBypass, and out-of-workspace fileEdits queue for approval.
+      // Script execution, git commands (fsmonitor risk), subexpressions, secret reads, sandboxBypass, and out-of-workspace fileEdits queue for approval.
       const pendingCalls = [
+        Promise.resolve(
+          runtime.onPermissionRequest(
+            {
+              kind: "shell",
+              fullCommandText: "npm test",
+              resolvedWorkingDirectory: workspace,
+              possiblePaths: [],
+              possibleUrls: [],
+            } as never,
+            { sessionId: "sess-shell" } as never,
+          ),
+        ),
+        Promise.resolve(
+          runtime.onPermissionRequest(
+            {
+              kind: "shell",
+              fullCommandText: "ls (node -e 'console.error(1)')",
+              resolvedWorkingDirectory: workspace,
+              possiblePaths: [],
+              possibleUrls: [],
+            } as never,
+            { sessionId: "sess-shell" } as never,
+          ),
+        ),
+        Promise.resolve(
+          runtime.onPermissionRequest(
+            {
+              kind: "shell",
+              fullCommandText: "git status",
+              resolvedWorkingDirectory: workspace,
+              possiblePaths: [],
+              possibleUrls: [],
+            } as never,
+            { sessionId: "sess-shell" } as never,
+          ),
+        ),
+        Promise.resolve(
+          runtime.onPermissionRequest(
+            {
+              kind: "shell",
+              fullCommandText: "git grep --open-files-in-pager=node pattern",
+              resolvedWorkingDirectory: workspace,
+              possiblePaths: [],
+              possibleUrls: [],
+            } as never,
+            { sessionId: "sess-shell" } as never,
+          ),
+        ),
         Promise.resolve(
           runtime.onPermissionRequest(
             {
@@ -411,11 +462,50 @@ describe("Entra allowlist, Host-spoof protection, and secret file boundaries", (
           ),
         ),
       ];
-      expect((await runtime.snapshot()).requests).toHaveLength(3);
+      expect((await runtime.snapshot()).requests).toHaveLength(7);
       runtime.cancelPending();
       await Promise.all(pendingCalls);
     } finally {
       await rm(workspace, { recursive: true, force: true });
     }
+  });
+
+  it("rejects repos with extensions.worktreeConfig or core.worktree and disables submodule recursion", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { inspectRepoLocalGitSafetyEnv } = await import("@/lib/git-env");
+    const { withPinnedGitRemote } = await import("@/lib/git-remote-guard");
+
+    const repoDir = await mkdtemp(path.join(os.tmpdir(), "wb-git-safety-"));
+    try {
+      execFileSync(resolveGitExecutable(), ["init", "-q"], { cwd: repoDir, windowsHide: true });
+      const cleanEnv = await inspectRepoLocalGitSafetyEnv(repoDir);
+      const envEntries = Object.entries(cleanEnv);
+      expect(envEntries.some(([, value]) => value === "submodule.recurse")).toBe(true);
+      expect(envEntries.some(([, value]) => value === "fetch.recurseSubmodules")).toBe(true);
+
+      execFileSync(resolveGitExecutable(), ["config", "--local", "core.repositoryformatversion", "1"], {
+        cwd: repoDir,
+        windowsHide: true,
+      });
+      execFileSync(resolveGitExecutable(), ["config", "--local", "extensions.worktreeConfig", "true"], {
+        cwd: repoDir,
+        windowsHide: true,
+      });
+      await expect(inspectRepoLocalGitSafetyEnv(repoDir)).rejects.toThrow(/worktreeConfig/i);
+    } finally {
+      await rm(repoDir, { recursive: true, force: true });
+    }
+
+    await expect(
+      withPinnedGitRemote("https://[64:ff9b::169.254.169.254]/a/b.git", async () => "nope", {
+        NODE_ENV: "test",
+      }),
+    ).rejects.toThrow(/private or loopback/i);
+    await expect(
+      withPinnedGitRemote("https://github.com/org/repo.git", async () => "nope", {
+        NODE_ENV: "test",
+        WORKBOARD_ALLOWED_GIT_HOSTS: "gitlab.com",
+      }),
+    ).rejects.toThrow(/WORKBOARD_ALLOWED_GIT_HOSTS/i);
   });
 });

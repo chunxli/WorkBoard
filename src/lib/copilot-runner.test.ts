@@ -10,7 +10,15 @@ vi.mock("@/lib/copilot-session-insights", async (original) => ({
   ...await original<typeof import("./copilot-session-insights")>(),
   readCopilotSessionInsights: mocks.insights,
 }));
-import { cancelRun, getRunLogPath, isNativeCopilotRunActive, startCopilotRun } from "./copilot-runner";
+import {
+  cancelRun,
+  getRunLogPath,
+  isModelUnavailableError,
+  isNativeCopilotRunActive,
+  isUnsupportedContextTierError,
+  isUnsupportedReasoningEffortError,
+  startCopilotRun,
+} from "./copilot-runner";
 import * as processControl from "./copilot-process";
 
 let root: string;
@@ -231,6 +239,11 @@ describe("native CLI process execution without SDK", () => {
     const log = await readFile(result.logPath, "utf8");
     expect(log).toContain("Synthetic final response");
     expect(log).toContain('Reasoning effort "max" is not supported by "gemini-4-carbon"; retrying with "high".');
+
+    // Also match real Copilot SDK JSON-RPC error strings without CLI "Error:" prefix
+    expect(isModelUnavailableError('Request session.create failed with message: Model "nonexistent-model" is not available.')).toBe(true);
+    expect(isUnsupportedReasoningEffortError('Request session.create failed with message: session construction failed: Reasoning effort is not supported when using the "auto" model.')).toBe(true);
+    expect(isUnsupportedContextTierError('Request session.create failed with message: Context tier "long_context" is not supported for model "gpt-5.3-codex".')).toBe(true);
   });
 
   it.each(["cancel", "timeout"] as const)("terminates only the owned CLI process tree on %s", async (kind) => {

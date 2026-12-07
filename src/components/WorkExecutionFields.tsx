@@ -48,7 +48,7 @@ export default function WorkExecutionFields({
   allowedEngines?: readonly WorkExecutionSettingsValue["defaultEngine"][];
   sharedModelCatalog?: ReturnType<typeof useCopilotModelCatalog>;
 }) {
-  const localCatalog = useCopilotModelCatalog();
+  const localCatalog = useCopilotModelCatalog(!sharedModelCatalog);
   const modelCatalog = sharedModelCatalog ?? localCatalog;
   const [adjustmentNotice, setAdjustmentNotice] = useState<string | null>(null);
   const engines = allowedEngines ?? (["CLI", "SDK", "CASEIQ"] as const);

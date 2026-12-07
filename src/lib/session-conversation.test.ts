@@ -7,6 +7,7 @@ import {
   readSessionConversationPage,
   redactSensitiveToolOutput,
 } from "./session-conversation";
+import { createLineStreamRedactor } from "./secret-redaction";
 import { captureDirectorySnapshot, isSensitiveSnapshotPath } from "./directory-snapshot";
 
 const directories: string[] = [];
@@ -229,10 +230,70 @@ describe("session conversation history", () => {
     });
   });
 
-  it("redacts bearer tokens, PATs, and secret JSON fields in tool completion outputs", () => {
+  it("redacts bearer tokens, Basic/Token auth headers, PATs, and secret JSON fields in tool completion outputs", () => {
     const raw =
-      'Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload and ghp_1234567890abcdefghijklmnopqrstuvwx and {"access_token":"top-secret-value"}';
+      'Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload and Authorization: Basic dXNlcjpzZWNyZXRwYXNz and Authorization: Token super_secret_token_999 and CLIENT_SECRET="quoted-secret-123" and PASSWORD=\'single-secret-456\' and ghp_1234567890abcdefghijklmnopqrstuvwx and {"access_token":"top-secret-value","password":"Password123!"}';
     const scrubbed = redactSensitiveToolOutput(raw);
+    expect(scrubbed).not.toContain("dXNlcjpzZWNyZXRwYXNz");
+    expect(scrubbed).not.toContain("super_secret_token_999");
+    expect(scrubbed).not.toContain("quoted-secret-123");
+    expect(scrubbed).not.toContain("single-secret-456");
+    expect(scrubbed).not.toContain("Password123!");
+
+    const toolComplete = normalizeConversationEvent(
+      {
+        type: "tool.execution_complete",
+        data: {
+          toolCallId: "call-sec",
+          success: true,
+          result: { apiKey: "sk-live-secret-12345", password: "Password123!", ok: true },
+        },
+      },
+      "source",
+      3,
+    );
+    expect(toolComplete?.text).not.toContain("sk-live-secret-12345");
+    expect(toolComplete?.text).not.toContain("Password123!");
+    expect(toolComplete?.text).toContain("[redacted]");
+
+    const streamRedactor = createLineStreamRedactor();
+    const pemLines = [
+      "before",
+      "-----BEGIN RSA PRIVATE KEY-----",
+      "MIIEpAIBAAKCAQEAsecretkeybodyline1",
+      "MIIEpAIBAAKCAQEAsecretkeybodyline2",
+      "-----END RSA PRIVATE KEY-----",
+      "after",
+    ].map((line) => streamRedactor(line));
+    expect(pemLines.join("\n")).toContain("[redacted-private-key]");
+    expect(pemLines.join("\n")).not.toContain("secretkeybodyline1");
+    expect(pemLines.join("\n")).not.toContain("secretkeybodyline2");
+    expect(pemLines[0]).toBe("before");
+    expect(pemLines[5]).toBe("after");
+
+    // Unterminated PEM header followed by normal prose must recover instead of blanking the rest of the run
+    const unterminatedRedactor = createLineStreamRedactor();
+    const mixedLines = [
+      "-----BEGIN PRIVATE KEY-----",
+      "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ==",
+      "Normal log line after truncated snippet",
+    ].map((line) => unterminatedRedactor(line));
+    expect(mixedLines[0]).toBe("[redacted-private-key]");
+    expect(mixedLines[1]).toBe("");
+    expect(mixedLines[2]).toBe("Normal log line after truncated snippet");
+
+    // Short-wrapped base64 PEM body lines must remain suppressed until the END marker
+    const shortWrapRedactor = createLineStreamRedactor();
+    const shortWrapLines = [
+      "before",
+      "-----BEGIN PRIVATE KEY-----",
+      "MIIE",
+      "vQIB",
+      "AQ==",
+      "-----END PRIVATE KEY-----",
+      "after",
+    ].map((line) => shortWrapRedactor(line));
+    expect(shortWrapLines).toEqual(["before", "[redacted-private-key]", "", "", "", "", "after"]);
     expect(scrubbed).not.toContain("secretpayload");
     expect(scrubbed).not.toContain("ghp_1234567890");
     expect(scrubbed).not.toContain("top-secret-value");

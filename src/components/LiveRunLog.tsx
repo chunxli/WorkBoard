@@ -20,6 +20,30 @@ function splitVisibleLog(log: string): string[] {
   return log.split("\n").filter(Boolean).slice(-MAX_VISIBLE_LOG_LINES);
 }
 
+function mergePersistedWithBufferedLines(
+  persisted: readonly string[],
+  buffered: readonly string[],
+): string[] {
+  if (buffered.length === 0) return [...persisted];
+  if (persisted.length === 0) return [...buffered];
+  const maxOverlap = Math.min(persisted.length, buffered.length);
+  let overlap = 0;
+  for (let k = maxOverlap; k >= 1; k--) {
+    let matches = true;
+    for (let i = 0; i < k; i++) {
+      if (persisted[persisted.length - k + i] !== buffered[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = k;
+      break;
+    }
+  }
+  return [...persisted, ...buffered.slice(overlap)];
+}
+
 export default function LiveRunLog({
   runId,
   initialLog,
@@ -52,16 +76,76 @@ export default function LiveRunLog({
     let stopped = false;
     let lastStatus = isLive ? "RUNNING" : "UNKNOWN";
 
+    let sseHealthy = false;
+    let catchUpInFlight = false;
+    let catchUpPending = false;
+    let bufferedSseLines: string[] = [];
+    const syncLiveLog = async () => {
+      if (stopped) return;
+      if (catchUpInFlight) {
+        catchUpPending = true;
+        return;
+      }
+      catchUpInFlight = true;
+      bufferedSseLines = [];
+      try {
+        const res = await fetch(`/api/runs/${runId}?view=live`);
+        if (!res.ok) return;
+        const data: { log?: string; status?: string } = await res.json();
+        if (stopped) return;
+        if (typeof data.log === "string") {
+          const persisted = splitVisibleLog(data.log);
+          const merged = mergePersistedWithBufferedLines(persisted, bufferedSseLines);
+          setLines(merged.slice(-MAX_VISIBLE_LOG_LINES));
+        }
+        if (data.status && data.status !== lastStatus) {
+          lastStatus = data.status;
+          setFinished(data.status !== "PENDING" && data.status !== "RUNNING");
+          if (refreshOnStatusChange) router.refresh();
+        }
+        if (data.status && data.status !== "PENDING" && data.status !== "RUNNING" && !(historySync && data.status === "UNKNOWN")) {
+          stopped = true;
+          sseHealthy = false;
+          setFinished(true);
+          source?.close();
+          clearInterval(pollTimer);
+          if (refreshOnStatusChange) router.refresh();
+        }
+      } catch {
+        // Ignore transient fetch failures; the next tick will retry.
+      } finally {
+        bufferedSseLines = [];
+        catchUpInFlight = false;
+        if (catchUpPending && !stopped) {
+          catchUpPending = false;
+          void syncLiveLog();
+        }
+      }
+    };
+
     function connect() {
       source = new EventSource(`/api/runs/${runId}/stream`);
+      source.onopen = () => {
+        // Sync immediately on open/reconnect, but keep polling active until the server confirms
+        // attachment to a live emitter (PENDING runs may take up to 750ms to attach).
+        void syncLiveLog();
+      };
+      source.addEventListener("attached", () => {
+        if (stopped) return;
+        sseHealthy = true;
+        void syncLiveLog();
+      });
 
       source.onmessage = (e) => {
         if (stopped) return;
+        sseHealthy = true;
         const event: CopilotRunEvent = JSON.parse(e.data);
         if (event.type === "line" && event.data) {
+          if (catchUpInFlight) bufferedSseLines.push(event.data);
           setLines((prev) => [...prev, event.data!].slice(-MAX_VISIBLE_LOG_LINES));
         } else if (event.type === "exit" || event.type === "error") {
           stopped = true;
+          sseHealthy = false;
           setFinished(true);
           source?.close();
           if (refreshOnStatusChange) router.refresh();
@@ -71,6 +155,7 @@ export default function LiveRunLog({
       // A dropped connection (network blip, laptop sleep, etc.) isn't the same as the run
       // finishing — reconnect instead of leaving the UI stuck on "Live" forever.
       source.onerror = () => {
+        sseHealthy = false;
         source?.close();
         if (!stopped) reconnectTimer = setTimeout(connect, 2000);
       };
@@ -78,35 +163,12 @@ export default function LiveRunLog({
 
     if (!historySync) connect();
 
-    // Safety net alongside SSE: periodically re-fetch the full persisted log and status
-    // directly, in case an event was missed (e.g. a dropped connection reconnecting mid-line,
-    // or any other gap) — this guarantees the view eventually matches what a manual reload shows,
-    // without requiring the user to actually reload.
-    const pollTimer = setInterval(async () => {
-      if (stopped) return;
-      try {
-        const res = await fetch(`/api/runs/${runId}?view=live`);
-        if (!res.ok) return;
-        const data: { log?: string; status?: string } = await res.json();
-        if (stopped) return;
-        if (typeof data.log === "string") {
-          setLines(splitVisibleLog(data.log));
-        }
-        if (data.status && data.status !== lastStatus) {
-          lastStatus = data.status;
-          setFinished(data.status !== "PENDING" && data.status !== "RUNNING");
-          if (refreshOnStatusChange) router.refresh();
-        }
-        if (data.status && data.status !== "PENDING" && data.status !== "RUNNING" && !(historySync && data.status === "UNKNOWN")) {
-          stopped = true;
-          setFinished(true);
-          source?.close();
-          clearInterval(pollTimer);
-          if (refreshOnStatusChange) router.refresh();
-        }
-      } catch {
-        // Ignore transient fetch failures; the next tick will retry.
-      }
+    // Safety net alongside SSE: periodically re-fetch the persisted log and status when
+    // historySync is active or SSE is disconnected/reconnecting. While SSE is open and healthy,
+    // skip redundant full-tail HTTP polls every 4s.
+    const pollTimer = setInterval(() => {
+      if (stopped || (!historySync && sseHealthy)) return;
+      void syncLiveLog();
     }, 4000);
 
     return () => {

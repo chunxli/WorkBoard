@@ -283,9 +283,6 @@ export default function WorkLaunchSessionsEditor({
                       updateSessionSettings(session.id, {
                         ...session.settings,
                         defaultEngine: nextEngine,
-                        ...(nextEngine === "CASEIQ"
-                          ? { permissionMode: "default", outputFormat: "json" }
-                          : {}),
                       });
                     }}
                     className="ui-input min-h-8 w-32 px-2.5 py-1 text-xs font-medium"

@@ -144,9 +144,16 @@ export function normalizeConversationEvent(value: unknown, generation: string, o
   }
   if (type === "tool.execution_complete") {
     const failed = toolExecutionFailed(data);
-    const rawText = contentText(data.result) || contentText(data.error) || (data.result === undefined ? "" : JSON.stringify(data.result, null, 2));
+    const structuredResult =
+      contentText(data.result) ||
+      contentText(data.error) ||
+      (data.result === undefined
+        ? data.error === undefined
+          ? ""
+          : serializeRedactedSessionEvent(data.error, 2)
+        : serializeRedactedSessionEvent(data.result, 2));
     return { ...base, role: "tool", title: typeof data.toolName === "string" ? data.toolName : "Tool result", status: failed ? "failed" : "success",
-      text: redactSensitiveToolOutput(rawText) };
+      text: redactSensitiveToolOutput(structuredResult) };
   }
   if (type.startsWith("subagent.")) {
     return { ...base, title: typeof data.agentDisplayName === "string" ? data.agentDisplayName : typeof data.agentName === "string" ? data.agentName : "Subagent",
