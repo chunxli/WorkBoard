@@ -274,7 +274,7 @@ export default function AppVersionBadge({
         <div
           role="dialog"
           aria-label="App version and updates"
-          className="ui-panel absolute right-0 top-11 z-50 w-80 whitespace-normal p-4 shadow-2xl"
+          className="absolute right-0 top-11 z-50 w-80 whitespace-normal rounded-lg border border-[var(--line)] bg-[var(--surface)] p-4 shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-neutral-800 pb-2.5">
             <div>
@@ -295,7 +295,7 @@ export default function AppVersionBadge({
           </div>
 
           <div className="mt-3 space-y-2.5 text-xs">
-            <div className="rounded-md border border-neutral-800 bg-neutral-950/60 p-2.5">
+            <div className="rounded-md border border-[var(--line)] bg-[var(--surface-raised)] p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold text-neutral-400">Current</span>
                 <span className="font-mono font-bold text-neutral-100">{shortSha}</span>
@@ -308,7 +308,7 @@ export default function AppVersionBadge({
             </div>
 
             {snapshot?.latestCommit && (
-              <div className="rounded-md border border-neutral-800 bg-neutral-950/60 p-2.5">
+              <div className="rounded-md border border-[var(--line)] bg-[var(--surface-raised)] p-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-semibold text-neutral-400">Latest origin/main</span>
                   <span className="font-mono font-bold text-emerald-300">

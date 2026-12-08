@@ -188,21 +188,37 @@ async function readCommitInfoAsync(cwd: string, ref: string): Promise<AppCommitI
   return res.ok ? parseCommitInfo(res.stdout) : null;
 }
 
+function readBakedBuildCommit(): AppCommitInfo | null {
+  const sha = process.env.WORKBOARD_BUILD_COMMIT_SHA?.trim();
+  const shortSha = process.env.WORKBOARD_BUILD_COMMIT_SHORT_SHA?.trim();
+  if (!sha || !/^[a-f0-9]{40}$/i.test(sha) || !shortSha) return null;
+  return {
+    sha: sha.toLowerCase(),
+    shortSha: shortSha.toLowerCase(),
+    subject: (process.env.WORKBOARD_BUILD_COMMIT_SUBJECT ?? "").trim(),
+    committedAt: (process.env.WORKBOARD_BUILD_COMMIT_DATE ?? "").trim(),
+  };
+}
+
+function isDefaultAppRoot(root?: string): boolean {
+  return !root || path.resolve(root) === path.resolve(process.cwd());
+}
+
 /**
- * Returns the Git commit that this running Work Board server booted with.
- * Captured once per process in `globalThis` so an on-disk `git pull` doesn't mask
- * that the running process still needs a restart.
+ * Returns the Git commit that this running Work Board server was built/booted with.
+ * Uses the build-time baked commit (falling back to a process-wide boot-time capture)
+ * so an on-disk `git pull` or `git commit` never masks that the running server needs a restart.
  */
 export function getRunningAppCommit(root?: string): AppCommitInfo | null {
-  if (!root) {
+  if (isDefaultAppRoot(root)) {
     if (globalForAppUpdate.workboardBootCommit !== undefined) {
       return globalForAppUpdate.workboardBootCommit;
     }
-    const info = readCommitInfoSync(process.cwd(), "HEAD");
+    const info = readBakedBuildCommit() ?? readCommitInfoSync(process.cwd(), "HEAD");
     globalForAppUpdate.workboardBootCommit = info;
     return info;
   }
-  return readCommitInfoSync(root, "HEAD");
+  return readCommitInfoSync(root!, "HEAD");
 }
 
 function readBoundedRegularJson(filePath: string): unknown | null {
@@ -520,7 +536,7 @@ export async function triggerAppSelfUpdate(options: { root?: string } = {}): Pro
   globalForAppUpdate.workboardUpdateTriggerInFlight = true;
   try {
     const root = options.root ?? process.cwd();
-    const status = await getAppUpdateStatus({ refresh: true, root });
+    const status = await getAppUpdateStatus({ refresh: true, root: options.root });
     if (!status.updateAvailable) {
       return { started: false, alreadyUpToDate: true, status };
     }
@@ -542,7 +558,7 @@ export async function triggerAppSelfUpdate(options: { root?: string } = {}): Pro
       updatedAt: now,
       finishedAt: null,
       fromCommit: status.runningCommit?.sha ?? status.diskCommit?.sha ?? null,
-      toCommit: status.latestCommit?.sha ?? null,
+      toCommit: status.latestCommit?.sha ?? status.diskCommit?.sha ?? null,
       installedDependencies: false,
       error: null,
       message: "Starting Work Board update…",
@@ -562,33 +578,56 @@ export async function triggerAppSelfUpdate(options: { root?: string } = {}): Pro
       throw new Error("Refusing redirected app-update log path.");
     }
 
+    // Launch via a short-lived --trampoline process that spawns the detached worker and exits
+    // immediately. On Windows this severs Win32_Process.ParentProcessId from the Next.js server
+    // so `taskkill /PID <serverPid> /T /F` during restart cannot kill the updater itself.
     const logFd = openSync(/* turbopackIgnore: true */ logFile, "a", 0o600);
+    let trampolineExit: number | null;
     try {
-      const child = spawn(process.execPath, [scriptPath, "--update-id", updateId], {
-        cwd: root,
-        detached: true,
-        windowsHide: true,
-        stdio: ["ignore", logFd, logFd],
-        env: process.env,
+      trampolineExit = await new Promise<number | null>((resolve, reject) => {
+        const trampoline = spawn(
+          process.execPath,
+          [scriptPath, "--trampoline", "--update-id", updateId],
+          {
+            cwd: root,
+            detached: true,
+            windowsHide: true,
+            stdio: ["ignore", logFd, logFd],
+            env: process.env,
+          },
+        );
+        const timer = setTimeout(() => {
+          try { trampoline.kill(); } catch {}
+          reject(new Error("Timed out launching the background updater process."));
+        }, 10_000);
+        trampoline.once("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        trampoline.once("exit", (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
       });
-      if (child.pid) {
-        progress.pid = child.pid;
-        writeStatusFileAtomic(statusFile, progress);
-      }
-      child.unref();
     } finally {
       closeSync(logFd);
     }
 
+    if (trampolineExit !== 0) {
+      throw new Error(`Background updater launcher exited with code ${trampolineExit ?? "unknown"}.`);
+    }
+
+    const latestProgress = readAppUpdateProgress(root) ?? progress;
+
     // Invalidate remote cache so post-update status re-reads fresh state.
-    if (path.resolve(root) === path.resolve(process.cwd())) {
+    if (isDefaultAppRoot(options.root)) {
       globalForAppUpdate.workboardRemoteCheckCache = null;
     }
 
     return {
       started: true,
-      progress,
-      status: { ...status, updateProgress: progress, canOneClickUpdate: false },
+      progress: latestProgress,
+      status: { ...status, updateProgress: latestProgress, canOneClickUpdate: false },
     };
   } finally {
     globalForAppUpdate.workboardUpdateTriggerInFlight = false;

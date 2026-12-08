@@ -203,6 +203,33 @@ describe("Git-backed app update inspection", () => {
     expect(status.isMainBranch).toBe(true);
   });
 
+  it("preserves baked build commit even when process.cwd() is passed explicitly", () => {
+    const prevSha = process.env.WORKBOARD_BUILD_COMMIT_SHA;
+    const prevShort = process.env.WORKBOARD_BUILD_COMMIT_SHORT_SHA;
+    const prevSubject = process.env.WORKBOARD_BUILD_COMMIT_SUBJECT;
+    const prevDate = process.env.WORKBOARD_BUILD_COMMIT_DATE;
+    try {
+      resetAppUpdateCacheForTests();
+      process.env.WORKBOARD_BUILD_COMMIT_SHA = commitA.sha;
+      process.env.WORKBOARD_BUILD_COMMIT_SHORT_SHA = commitA.shortSha;
+      process.env.WORKBOARD_BUILD_COMMIT_SUBJECT = commitA.subject;
+      process.env.WORKBOARD_BUILD_COMMIT_DATE = commitA.committedAt;
+
+      expect(getRunningAppCommit()).toEqual(commitA);
+      expect(getRunningAppCommit(process.cwd())).toEqual(commitA);
+    } finally {
+      if (prevSha === undefined) delete process.env.WORKBOARD_BUILD_COMMIT_SHA;
+      else process.env.WORKBOARD_BUILD_COMMIT_SHA = prevSha;
+      if (prevShort === undefined) delete process.env.WORKBOARD_BUILD_COMMIT_SHORT_SHA;
+      else process.env.WORKBOARD_BUILD_COMMIT_SHORT_SHA = prevShort;
+      if (prevSubject === undefined) delete process.env.WORKBOARD_BUILD_COMMIT_SUBJECT;
+      else process.env.WORKBOARD_BUILD_COMMIT_SUBJECT = prevSubject;
+      if (prevDate === undefined) delete process.env.WORKBOARD_BUILD_COMMIT_DATE;
+      else process.env.WORKBOARD_BUILD_COMMIT_DATE = prevDate;
+      resetAppUpdateCacheForTests();
+    }
+  });
+
   it("rejects symlinked status files and marks stale dead updater PIDs as failed", async () => {
     const root = await makeTempDir("wb-upd-state-");
     const dataDir = path.join(root, "data");

@@ -1,6 +1,9 @@
 export async function register() {
   // Only start background scheduling in the actual Node server process (not edge/build).
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { getRunningAppCommit } = await import("@/lib/app-update");
+    getRunningAppCommit();
+
     const { preventSystemSleep } = await import("@/lib/keep-awake");
     preventSystemSleep();
 

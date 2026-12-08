@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { existsSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import {
@@ -120,18 +120,22 @@ function resolveNpmCliJs() {
 }
 
 function runNpmCi(root, environment) {
+  const npmEnv = { ...environment };
+  delete npmEnv.NODE_ENV;
+  delete npmEnv.npm_config_production;
+  delete npmEnv.NPM_CONFIG_PRODUCTION;
   const npmCli = resolveNpmCliJs();
   const result = npmCli
     ? spawnSync(process.execPath, [npmCli, "ci"], {
         cwd: root,
-        env: environment,
+        env: npmEnv,
         stdio: "inherit",
         windowsHide: true,
         timeout: 300_000,
       })
     : spawnSync(process.platform === "win32" ? "npm.cmd" : "npm", ["ci"], {
         cwd: root,
-        env: environment,
+        env: npmEnv,
         stdio: "inherit",
         windowsHide: true,
         timeout: 300_000,
@@ -143,16 +147,64 @@ function runNpmCi(root, environment) {
 
 function parseArgs(argv) {
   let updateId = "";
+  let trampoline = false;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--update-id" && argv[i + 1]) {
       updateId = argv[i + 1];
       i++;
+    } else if (argv[i] === "--trampoline") {
+      trampoline = true;
     }
   }
   if (!/^[a-zA-Z0-9-]{8,80}$/.test(updateId)) {
     throw new Error("Missing or invalid --update-id argument.");
   }
-  return { updateId };
+  return { updateId, trampoline };
+}
+
+function launchDetachedWorker(updateId) {
+  const root = realpathSync(path.resolve(import.meta.dirname, ".."));
+  const dataDir = path.join(root, "data");
+  const statusFile = path.join(dataDir, "app-update-status.json");
+  const logFile = path.join(dataDir, "app-update.log");
+  const scriptPath = path.join(root, "scripts", "workboard-self-update.mjs");
+  ensurePrivateDirectory(dataDir);
+  assertSafePath(statusFile);
+  assertSafePath(logFile);
+
+  const logFd = openSync(logFile, "a", 0o600);
+  let workerPid = null;
+  try {
+    const child = spawn(process.execPath, [scriptPath, "--update-id", updateId], {
+      cwd: root,
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", logFd, logFd],
+      env: process.env,
+    });
+    workerPid = child.pid ?? null;
+    child.unref();
+  } finally {
+    closeSync(logFd);
+  }
+
+  if (!workerPid) {
+    throw new Error("Failed to spawn detached self-update worker.");
+  }
+
+  const existingText = readOptionalText(statusFile);
+  if (existingText) {
+    try {
+      const existing = JSON.parse(existingText);
+      if (existing && existing.id === updateId) {
+        existing.pid = workerPid;
+        existing.updatedAt = new Date().toISOString();
+        writePrivateFile(statusFile, `${JSON.stringify(existing, null, 2)}\n`);
+      }
+    } catch {
+      // Ignore malformed status file; worker will rewrite it immediately.
+    }
+  }
 }
 
 export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
@@ -192,8 +244,9 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
   };
 
   writeStatus({});
+  console.log(`[Work Board self-update] Starting update ${updateId} (PID ${process.pid})`);
   // Allow the triggering HTTP 202 response to flush cleanly to the browser before restarting.
-  await new Promise((resolve) => setTimeout(resolve, 350));
+  await new Promise((resolve) => setTimeout(resolve, 500));
 
   const gitBin = resolveGitBinary();
   let diskBefore = null;
@@ -261,8 +314,14 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
         throw new Error(`git merge --ff-only failed: ${sanitizeError(mergeRes.stderr || mergeRes.error)}`);
       }
       pulled = true;
+    }
 
-      const diffRes = runGit(root, gitBin, ["diff", "--name-only", diskBefore, targetCommit]);
+    const diffBase =
+      state.fromCommit && /^[a-f0-9]{40}$/i.test(state.fromCommit)
+        ? state.fromCommit
+        : diskBefore;
+    if (diffBase && targetCommit && diffBase !== targetCommit) {
+      const diffRes = runGit(root, gitBin, ["diff", "--name-only", diffBase, targetCommit]);
       if (!diffRes.error && diffRes.status === 0) {
         const changedFiles = diffRes.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
         needsNpmCi = changedFiles.some((file) => file === "package-lock.json" || file === "package.json");
@@ -271,6 +330,7 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
     }
 
     const environment = loadRuntimeEnvironment(root, process.env);
+    delete environment.NODE_ENV;
     await runBackground("restart", {
       root,
       environment,
@@ -288,6 +348,8 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
       },
       afterStop: async () => {
         serverStopped = true;
+        // Brief grace period for Windows socket/file handles to release before npm ci / build.
+        await new Promise((resolve) => setTimeout(resolve, 600));
         if (needsNpmCi) {
           writeStatus({ status: "installing", message: "Installing updated npm dependencies (npm ci)…" });
           runNpmCi(root, environment);
@@ -340,9 +402,18 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const { updateId } = parseArgs(process.argv.slice(2));
-  runSelfUpdate({ updateId }).catch((error) => {
-    console.error(`[Work Board self-update] ${sanitizeError(error)}`);
-    process.exitCode = 1;
-  });
+  const { updateId, trampoline } = parseArgs(process.argv.slice(2));
+  if (trampoline) {
+    try {
+      launchDetachedWorker(updateId);
+    } catch (error) {
+      console.error(`[Work Board self-update] ${sanitizeError(error)}`);
+      process.exitCode = 1;
+    }
+  } else {
+    runSelfUpdate({ updateId }).catch((error) => {
+      console.error(`[Work Board self-update] ${sanitizeError(error)}`);
+      process.exitCode = 1;
+    });
+  }
 }
