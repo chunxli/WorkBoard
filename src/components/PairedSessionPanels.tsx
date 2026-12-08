@@ -210,6 +210,7 @@ export function PairedLaneToolbar({
   label: customLabel,
   modelLabel,
   reasoningEffort,
+  settingsControl,
   sessionId,
   headingId,
   runActions,
@@ -228,6 +229,7 @@ export function PairedLaneToolbar({
   label?: string;
   modelLabel?: string | null;
   reasoningEffort?: string | null;
+  settingsControl?: ReactNode;
   sessionId: string;
   headingId: string;
   runActions?: ReactNode;
@@ -308,11 +310,11 @@ export function PairedLaneToolbar({
           <><TerminalSquare size={15} aria-hidden="true" />{label}</>
         )}
       </h2>
-      {modelLabel && (
+      {settingsControl ?? (modelLabel && (
         <span className="work-paired-model-chip" title={`Model: ${modelLabel}${reasoningEffort ? ` · effort: ${reasoningEffort}` : ""}`}>
           {modelLabel}{reasoningEffort ? ` · ${reasoningEffort}` : ""}
         </span>
-      )}
+      ))}
       <span className="work-paired-session-id" title={`Session ${sessionId}`}>{sessionId.slice(0, 8)}</span>
     </div>
     {runActions}

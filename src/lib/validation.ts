@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sessionExecutionOverridesSchema } from "@/lib/session-execution-settings";
 import { attachmentIdsSchema } from "@/lib/work-attachment-types";
 import { isAllowedGitRemoteUrl, isValidGitBranchName } from "@/lib/resource-input";
 import { isDisallowedUncPath, isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
@@ -202,6 +203,7 @@ export const followUpWorkSchema = z.object({
   requestId: z.string().uuid().optional(),
   attachmentIds: attachmentIdsSchema.default([]),
   queue: z.boolean().default(false),
+  executionOverrides: sessionExecutionOverridesSchema.optional(),
 }).strict().refine((value) => value.prompt.length > 0 || value.attachmentIds.length > 0, "Enter a prompt or attach a file.")
   .refine((value) => !value.attachmentIds.length || value.requestId, "Attachment messages require a request ID.")
   .refine((value) => !value.queue || value.requestId && typeof value.expectedParentRunId === "string",

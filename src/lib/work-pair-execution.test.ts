@@ -435,6 +435,65 @@ describe("paired Work admission and execution using isolated SQLite", () => {
     expect(mocks.enqueue).toHaveBeenCalledTimes(2);
   });
 
+  it("applies per-target executionOverrides in paired Follow Up and verifies them on idempotent retry", async () => {
+    const { cli, caseiq, followUp } = await initial();
+    await db.run.updateMany({
+      where: { id: { in: [cli.runId, caseiq.runId] } },
+      data: { status: "SUCCESS", startedAt: new Date(), finishedAt: new Date() },
+    });
+
+    const requestWithOverrides = {
+      ...followUp,
+      targets: [
+        {
+          lane: "CLI" as const,
+          expectedParentRunId: cli.runId,
+          executionOverrides: { model: "gpt-5.4", reasoningEffort: "xhigh" as const, contextTier: "long_context" as const },
+        },
+        {
+          lane: "CASEIQ" as const,
+          expectedParentRunId: caseiq.runId,
+          executionOverrides: { model: "claude-opus-4.6", reasoningEffort: "high" as const, agent: "triage" },
+        },
+      ],
+    };
+
+    const receipt = await sendPairedFollowUp(work.userId, work.id, requestWithOverrides);
+    const cliNext = receipt.runs.find((run) => run.lane === "CLI")!;
+    const caseIqNext = receipt.runs.find((run) => run.lane === "CASEIQ")!;
+
+    expect(await db.run.findUnique({ where: { id: cliNext.runId } })).toMatchObject({
+      model: "gpt-5.4",
+      reasoningEffort: "xhigh",
+      contextTier: "long_context",
+    });
+    expect(await db.run.findUnique({ where: { id: caseIqNext.runId } })).toMatchObject({
+      model: "claude-opus-4.6",
+      reasoningEffort: "high",
+      agent: "triage",
+    });
+
+    // Same requestId with identical overrides replays idempotently.
+    expect(await sendPairedFollowUp(work.userId, work.id, requestWithOverrides)).toMatchObject({
+      runs: expect.arrayContaining(receipt.runs),
+    });
+
+    // Same requestId with different overrides is rejected.
+    await expect(
+      sendPairedFollowUp(work.userId, work.id, {
+        ...requestWithOverrides,
+        targets: [
+          {
+            lane: "CLI",
+            expectedParentRunId: cli.runId,
+            executionOverrides: { model: "claude-sonnet-4.6" },
+          },
+          requestWithOverrides.targets[1],
+        ],
+      }),
+    ).rejects.toThrow("different paired message");
+  });
+
   it("rolls back both Runs when SQLite rejects the second insert", async () => {
     const { followUp } = await initial();
     await db.$executeRawUnsafe(`CREATE TRIGGER reject_paired_fixture BEFORE INSERT ON Run

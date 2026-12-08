@@ -3,6 +3,7 @@ import type { Stats } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { getCopilotSessionEventsPath, upgradeLegacyPermissionEvent } from "@/lib/copilot-session-compat";
 import { SessionUsageCounter, type SessionUsage } from "@/lib/session-usage";
+import type { SessionExecutionSettings } from "@/lib/session-execution-settings";
 import { toolExecutionFailed } from "@/lib/tool-execution-outcome";
 import type { WorkAttachment } from "@/lib/work-attachment-types";
 
@@ -75,6 +76,7 @@ export interface SessionConversationData {
   }[];
   promptHash: string | null;
   pendingPrompt: { runId: string; text: string; status: string; timestamp?: string; attachments?: WorkAttachment[] } | null;
+  sessionSettings?: SessionExecutionSettings;
 }
 
 interface HistoryCursor {

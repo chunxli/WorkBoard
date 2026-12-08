@@ -16,6 +16,7 @@ import { getTerminalSessionActivity } from "@/lib/terminal-resume";
 import { findActiveRunConflicts } from "@/lib/run-access";
 import { isTerminalRunTrigger } from "@/lib/terminal-run";
 import { ConversationReadError, readSessionConversationPage, type SessionConversationData } from "@/lib/session-conversation";
+import { normalizeSessionExecutionSettings } from "@/lib/session-execution-settings";
 import { parseWorkAttachments } from "@/lib/work-attachments";
 import { attachmentRelativePath } from "@/lib/work-attachment-types";
 import { getWorkQueueBlockedReason, orderPendingWorkRuns, QUEUED_FOLLOW_UP_MODE } from "@/lib/work-run-queue";
@@ -52,6 +53,11 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       status: true,
       directoryPath: true,
       promptHash: true,
+      agent: true,
+      model: true,
+      fallbackModel: true,
+      contextTier: true,
+      reasoningEffort: true,
       sessionPair: true,
       sessionSlots: { orderBy: { position: "asc" } },
     },
@@ -74,6 +80,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     historyUnavailableReason: null, sessionUsage: null, canFollowUp: false, blockedReason: null, terminalActive: false,
     canSteer: false, steeringRunId: null, steeringBlockedReason: null, steeringMessages: [],
     promptHash: work.promptHash, pendingPrompt: null,
+    sessionSettings: normalizeSessionExecutionSettings(work),
     canQueue: false, queueParentRunId: null, queueBlockedReason: null, queuedMessageCount: 0, queuedMessages: [],
   };
   try {
@@ -122,6 +129,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { id: true, status: true, trigger: true, hostname: true, createdAt: true, startedAt: true, finishedAt: true,
         engine: true, providerId: true, attachmentsJson: true, concurrencyMode: true, resumedFromRunId: true,
+        agent: true, model: true, fallbackModel: true, contextTier: true, reasoningEffort: true,
         terminalLaunches: { select: { id: true }, take: 1 } },
     });
     if (!work.hostname && !anchor.hostname && !runs.some((run) => run.hostname === hostname()) && authMode !== "local") {
@@ -188,6 +196,12 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
             ? "Wait for the active Run in this Work directory to finish." : null);
     base.canQueue = base.queueBlockedReason === null;
     if (base.canQueue) base.queueParentRunId = orderPendingWorkRuns(activeOwners).at(-1)?.id ?? null;
+    const settingsRun =
+      (base.queueParentRunId ? runs.find((run) => run.id === base.queueParentRunId) : null) ??
+      parent ??
+      current ??
+      null;
+    base.sessionSettings = normalizeSessionExecutionSettings(settingsRun ?? work);
     const queued = orderPendingWorkRuns(runs.filter((run) => run.status === "PENDING" && run.concurrencyMode === QUEUED_FOLLOW_UP_MODE));
     base.queuedMessageCount = queued.length;
     if (queued.length) {

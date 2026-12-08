@@ -75,6 +75,16 @@ export default async function RunDetailPage({
         .catch(() => "")
     : "";
 
+  const stderrLog = !pairedOutputError && run.outputDir
+    ? await assertSafeRunFilePath(path.join(run.outputDir, "stderr.log"), {
+        workDirectory: run.work?.directoryPath,
+        executionPath: run.executionPath,
+        isWorkRun: Boolean(run.work),
+      })
+        .then((safeStderr) => readRunLogTail(safeStderr))
+        .catch(() => "")
+    : "";
+
   const diff = pairedOutputError ? "" : run.outputDir
     ? await assertSafeRunFilePath(path.join(run.outputDir, "diff.patch"), {
         workDirectory: run.work?.directoryPath,
@@ -197,6 +207,15 @@ export default async function RunDetailPage({
           outputFormat={(run.outputFormat ?? run.task?.outputFormat ?? "text") === "json" ? "json" : "text"}
         />
       </section>
+
+      {stderrLog.trim() && (
+        <section>
+          <SectionHeading icon={TerminalSquare} title="Error output (stderr)" />
+          <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-red-900/60 bg-neutral-950/80 p-3 font-mono text-xs text-red-200">
+            {stderrLog}
+          </pre>
+        </section>
+      )}
 
       <details key={`details:${run.id}`} className="ui-panel group min-w-0 overflow-hidden">
         <summary className="flex cursor-pointer list-none items-center gap-3 px-4 py-3 [&::-webkit-details-marker]:hidden">

@@ -7,6 +7,7 @@ import {
   createPendingFollowUpRun,
   ensureFollowUpPrompt,
   executeWorkRun,
+  resolveFollowUpExecutionSettings,
 } from "@/lib/work-executor";
 import { getWorkQueueBlockedReason, getWorkRunQueueKey, orderPendingWorkRuns, QUEUED_FOLLOW_UP_MODE } from "@/lib/work-run-queue";
 import { getLocalManagedWorkRuntime } from "@/lib/managed-work-runtime";
@@ -76,10 +77,28 @@ export async function POST(
       if (parsed.data.requestId) {
         const existing = await prisma.run.findUnique({ where: { id: parsed.data.requestId } });
         if (existing) {
+          const existingParent = existing.resumedFromRunId
+            ? await prisma.run.findUnique({ where: { id: existing.resumedFromRunId } })
+            : null;
+          const expectedSettings = parsed.data.executionOverrides
+            ? resolveFollowUpExecutionSettings(work, existingParent, parsed.data.executionOverrides)
+            : null;
+          const overrideMismatch = Boolean(
+            expectedSettings && (
+              existing.model !== expectedSettings.model ||
+              existing.fallbackModel !== expectedSettings.fallbackModel ||
+              existing.agent !== expectedSettings.agent ||
+              (existing.status === "PENDING" && (
+                existing.contextTier !== expectedSettings.contextTier ||
+                existing.reasoningEffort !== expectedSettings.reasoningEffort
+              ))
+            )
+          );
           if (existing.workId !== work.id || existing.trigger !== "FOLLOW_UP" ||
             (existing.concurrencyMode === QUEUED_FOLLOW_UP_MODE) !== parsed.data.queue ||
             existing.promptSnapshot !== parsed.data.prompt ||
             parsed.data.expectedParentRunId !== undefined && existing.resumedFromRunId !== parsed.data.expectedParentRunId ||
+            overrideMismatch ||
             JSON.stringify(parseWorkAttachments(existing.attachmentsJson).map((file) => file.id)) !== JSON.stringify(parsed.data.attachmentIds)) {
             throw new FollowUpConflictError("This request ID already refers to a different message.");
           }
@@ -178,6 +197,7 @@ export async function POST(
           requestId: parsed.data.requestId,
           attachments,
           ...(parsed.data.queue ? { queue: true } : {}),
+          ...(parsed.data.executionOverrides ? { executionOverrides: parsed.data.executionOverrides } : {}),
         });
         if (!parsed.data.queue) {
           try {

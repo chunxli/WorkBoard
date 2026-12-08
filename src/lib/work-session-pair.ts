@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sessionExecutionOverridesSchema } from "@/lib/session-execution-settings";
 
 export const MAX_WORK_SESSIONS = 5;
 export const MIN_MULTI_SESSIONS = 2;
@@ -244,6 +245,7 @@ const target = z
     lane: laneSchema,
     slotKey: z.string().trim().min(1).max(64).optional(),
     expectedParentRunId: z.string().min(1).max(128),
+    executionOverrides: sessionExecutionOverridesSchema.optional(),
   })
   .strict();
 

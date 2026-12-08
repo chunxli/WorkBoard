@@ -1239,7 +1239,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-paired-model-chip {
-  max-width: 11rem;
+  max-width: 13rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1250,6 +1250,23 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
   font-family: var(--font-mono, monospace);
   font-size: 0.625rem;
   color: var(--neutral-300);
+}
+
+button.work-paired-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  cursor: pointer;
+}
+
+button.work-paired-model-chip:hover:not(:disabled) {
+  border-color: var(--neutral-500);
+  color: var(--neutral-100);
+}
+
+button.work-paired-model-chip.is-modified {
+  border-color: rgb(5 150 105 / 0.8);
+  color: rgb(110 231 183);
 }
 
 .work-paired-tab-model {

@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
   native: vi.fn(), sdk: vi.fn(), caseiq: vi.fn(), controlled: vi.fn(), prepare: vi.fn(), finalize: vi.fn(), attachments: vi.fn(),
   baseline: vi.fn<typeof import("./run-source-snapshot").captureRunSourceBaseline>(),
   sourceDiff: vi.fn<typeof import("./run-source-snapshot").captureRunSourceDiff>(),
-  insights: vi.fn(), writeSnapshot: vi.fn(),
+  insights: vi.fn(), writeSnapshot: vi.fn(), readRunLogTail: vi.fn(),
   append: vi.fn(), nativeActive: vi.fn(), controller: vi.fn(), retain: vi.fn(),
   prepareLaunch: vi.fn(), authorizeLaunch: vi.fn(), persistPrelaunchCancellation: vi.fn(), sealCompletion: vi.fn(),
 }));
@@ -50,6 +50,7 @@ vi.mock("@/lib/run-artifacts", () => ({
     outputDirectory: "C:\\synthetic\\output", stdout: "C:\\synthetic\\stdout.log",
     stderr: "C:\\synthetic\\stderr.log", snapshot: "C:\\synthetic\\run.json",
   }),
+  readRunLogTail: mocks.readRunLogTail,
   readWorkRunSnapshot: async () => null,
   writeRunSnapshot: mocks.writeSnapshot,
   serializeRunFinalization: async (_id: string, action: () => Promise<void>) => action(),
@@ -79,6 +80,7 @@ beforeEach(() => {
   mocks.sourceDiff.mockResolvedValue({ afterGitTree: null, diff: "" });
   mocks.count.mockResolvedValue(0);
   mocks.insights.mockResolvedValue(null);
+  mocks.readRunLogTail.mockResolvedValue("");
   mocks.nativeActive.mockReturnValue(false);
   mocks.controller.mockReturnValue(null);
   mocks.append.mockResolvedValue(undefined);
@@ -225,6 +227,28 @@ describe("Work execution engine routing", () => {
       expect(mocks.update).not.toHaveBeenCalled();
       expect(warning).toHaveBeenCalledOnce();
     } finally { warning.mockRestore(); }
+  });
+
+  it("surfaces redacted stderr summary in errorMessage when CaseIQ exits with a non-zero status", async () => {
+    mocks.find.mockResolvedValue(run("CASEIQ", false));
+    mocks.caseiq.mockResolvedValueOnce({
+      exitCode: 1, timedOut: false, cancelled: false, finalOutput: null,
+      cpuTimeMs: null, peakMemoryMb: null, incomplete: false, usage: null, model: "primary",
+    });
+    mocks.readRunLogTail.mockResolvedValueOnce(
+      "Could not start GitHub Copilot CLI at C:\\.tools\\npm-global\\copilot.cmd: UnsupportedWindowsCommandValue\n",
+    );
+
+    await executeWorkRun("run");
+
+    expect(mocks.settle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      where: { id: "run", status: "RUNNING" },
+      data: expect.objectContaining({
+        status: "FAILED",
+        exitCode: 1,
+        errorMessage: "Process exited with code 1: Could not start GitHub Copilot CLI at C:\\.tools\\npm-global\\copilot.cmd: UnsupportedWindowsCommandValue",
+      }),
+    }));
   });
 
   it.each(["ready", "attachment error", "record error"] as const)("waits for the durable decision before settling CaseIQ preparation cancellation (%s)", async (scenario) => {

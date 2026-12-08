@@ -5,6 +5,7 @@ import type { Prisma, Run } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { QUEUED_FOLLOW_UP_MODE } from "@/lib/work-run-queue";
 import { isCaseIqWebRun, webFollowUpBlockedReason } from "@/lib/runtime-provider";
+import type { SessionExecutionOverrides } from "@/lib/session-execution-settings";
 export { getWorkRunQueueKey } from "@/lib/work-run-queue";
 import { attachmentPrompt, type WorkAttachment } from "@/lib/work-attachment-types";
 import { parseWorkAttachments, readInitialWorkAttachments, runtimeWorkAttachments } from "@/lib/work-attachments";
@@ -35,6 +36,7 @@ import {
   finalizeWorkRunArtifacts,
   getWorkRunArtifactPaths,
   prepareWorkRunArtifacts,
+  readRunLogTail,
   readWorkRunSnapshot,
   serializeRunFinalization,
   writeRunSnapshot,
@@ -106,6 +108,7 @@ export async function createPendingFollowUpRun(options: {
   requestId?: string;
   attachments?: WorkAttachment[];
   queue?: boolean;
+  executionOverrides?: SessionExecutionOverrides;
 }) {
   const runId = options.requestId ?? randomUUID();
   const work = await prisma.work.findUniqueOrThrow({ where: { id: options.workId } });
@@ -124,7 +127,7 @@ export async function createPendingFollowUpRun(options: {
   const sessionId = parent?.copilotSessionId ?? randomUUID();
   const executionPath = parent?.executionPath ?? work.directoryPath;
   const outputDir = getWorkRunArtifactPaths(work.directoryPath, runId).outputDirectory;
-  const settings = resolveFollowUpExecutionSettings(work, parent);
+  const settings = resolveFollowUpExecutionSettings(work, parent, options.executionOverrides);
 
   return prisma.run.create({
     data: {
@@ -168,17 +171,34 @@ interface FollowUpSettingsSource {
 
 export function resolveFollowUpExecutionSettings(
   work: FollowUpSettingsSource,
-  parent: FollowUpSettingsSource | null
+  parent: FollowUpSettingsSource | null,
+  overrides?: SessionExecutionOverrides | null
 ) {
   const source = parent ?? work;
   const engine = parent?.engine ?? work.defaultEngine ?? "CLI";
+  const model = overrides?.model !== undefined ? overrides.model : source.model;
+  let fallbackModel = source.fallbackModel;
+  if (engine === "SDK") {
+    fallbackModel = overrides?.fallbackModel !== undefined ? null : source.fallbackModel;
+  } else if (overrides?.fallbackModel !== undefined) {
+    fallbackModel = model && overrides.fallbackModel && overrides.fallbackModel !== model
+      ? overrides.fallbackModel
+      : null;
+  } else if (overrides?.model !== undefined) {
+    fallbackModel = !model || source.fallbackModel === model ? null : source.fallbackModel;
+  }
+  const agent = engine === "SDK"
+    ? source.agent
+    : overrides?.agent !== undefined
+      ? overrides.agent
+      : source.agent;
   return {
     engine,
-    agent: source.agent,
-    model: source.model,
-    fallbackModel: source.fallbackModel,
-    contextTier: source.contextTier,
-    reasoningEffort: source.reasoningEffort,
+    agent,
+    model,
+    fallbackModel,
+    contextTier: overrides?.contextTier !== undefined ? overrides.contextTier : source.contextTier,
+    reasoningEffort: overrides?.reasoningEffort !== undefined ? overrides.reasoningEffort : source.reasoningEffort,
     permissionMode: engine === "CASEIQ" ? "default" : source.permissionMode ?? work.permissionMode ?? "default",
     outputFormat: engine === "CASEIQ" ? "json" : source.outputFormat ?? work.outputFormat ?? "text",
     timeoutSeconds: source.timeoutSeconds,
@@ -636,7 +656,6 @@ export async function executeWorkRun(runId: string): Promise<void> {
     const finalOutput = incomplete
       ? null
       : result.finalOutput ?? extractFinalCopilotOutput(stdout);
-    const errorMessage = "incompleteReason" in result ? result.incompleteReason : null;
     const status = result.cancelled
       ? "CANCELLED"
       : result.timedOut
@@ -646,6 +665,21 @@ export async function executeWorkRun(runId: string): Promise<void> {
           : result.exitCode === 0
             ? "SUCCESS"
             : "FAILED";
+    let errorMessage: string | null = "incompleteReason" in result ? result.incompleteReason ?? null : null;
+    if (status === "FAILED" && !errorMessage) {
+      const stderrTail = await readRunLogTail(artifactPaths.stderr).catch(() => "");
+      const stderrLines = stderrTail
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const stderrSummary = stderrLines.slice(-4).join(" | ").slice(0, 600);
+      if (stderrSummary) {
+        const prefix = result.exitCode !== null ? `Process exited with code ${result.exitCode}: ` : "";
+        errorMessage = redactSensitiveToolOutput(`${prefix}${stderrSummary}`);
+      } else if (result.exitCode !== null) {
+        errorMessage = `Process exited with code ${result.exitCode}.`;
+      }
+    }
     const finishedAt = new Date();
 
     await finalizeWorkRunArtifacts({

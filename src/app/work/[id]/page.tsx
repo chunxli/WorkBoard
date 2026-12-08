@@ -43,6 +43,7 @@ import CaseIqWorkPanel from "@/components/CaseIqWorkPanel";
 import CaseIqMcpConfiguration from "@/components/CaseIqMcpConfiguration";
 import WorkCapabilitiesPanel from "@/components/WorkCapabilitiesPanel";
 import { isCaseIqRuntime, runtimeProviderLabel, webFollowUpBlockedReason } from "@/lib/runtime-provider";
+import { normalizeSessionExecutionSettings } from "@/lib/session-execution-settings";
 import {
   isLegacyTwoLanePair,
   pairedLaneInfo,
@@ -129,8 +130,11 @@ async function sessionSlotDisplay(
     slotKey: slot.slotKey,
     label: slot.label,
     engine: slot.engine,
-    model: run?.model ?? slot.model,
-    reasoningEffort: run?.reasoningEffort ?? slot.reasoningEffort,
+    model: run ? run.model : slot.model,
+    fallbackModel: run ? run.fallbackModel : slot.fallbackModel,
+    contextTier: run ? run.contextTier : slot.contextTier,
+    reasoningEffort: run ? run.reasoningEffort : slot.reasoningEffort,
+    agent: run ? run.agent : slot.agent,
     sessionId, runId: run?.id ?? null,
     initialLog,
     isLive: runIsActive,
@@ -351,6 +355,8 @@ export default async function WorkDetailPage({
         workId={work.id}
         runId={latestRun?.id ?? null}
         runtimeEngine={latestRun?.engine ?? null}
+        defaultEngine={work.defaultEngine}
+        initialSessionSettings={normalizeSessionExecutionSettings(latestRun ?? work)}
         initialLog={latestLog}
         isLive={latestRun?.status === "PENDING" || latestRun?.status === "RUNNING"}
         awaitingRunStart={latestRunState?.displayStatus === "PENDING"}

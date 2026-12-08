@@ -12,7 +12,7 @@ Once Work Board is running, open the bilingual [in-app Docs](http://localhost:31
 
 For a concise Chinese/English guide to setup and basic usage, see [README.quickstart.md](README.quickstart.md).
 
-**Prerequisites:** Git, **Node.js 24 LTS** with npm (recommended), and the [GitHub Copilot CLI](https://github.com/github/copilot-cli) installed on `PATH`. Sign in to Copilot once with `copilot login` before running Work tasks. Work Board's local website does not require an Entra application or client secret.
+**Prerequisites:** Git, **Node.js 24 LTS** with npm (recommended), and the [GitHub Copilot CLI](https://github.com/github/copilot-cli) installed on `PATH` (via WinGet, Homebrew, install script, Scoop/Chocolatey, or global npm/pnpm/yarn/Bun/Volta `@github/copilot`; optional override via `WORKBOARD_COPILOT_CLI_PATH`). Sign in to Copilot once with `copilot login` before running Work tasks. Work Board's local website does not require an Entra application or client secret.
 
 ### Windows PowerShell
 

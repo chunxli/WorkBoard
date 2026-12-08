@@ -33,6 +33,14 @@ import {
 import { isCaseIqAuthenticationCommand } from "@/lib/caseiq-options";
 import { AttachmentDraft, MessageAttachments, useMessageAttachments } from "@/components/WorkMessageAttachments";
 import ComposerSavedPrompts from "@/components/ComposerSavedPrompts";
+import { useCopilotModelCatalog } from "@/components/CopilotModelOptions";
+import SessionExecutionControls from "@/components/SessionExecutionControls";
+import {
+  diffSessionExecutionOverrides,
+  normalizeSessionExecutionSettings,
+  type SessionExecutionOverrides,
+  type SessionExecutionSettings,
+} from "@/lib/session-execution-settings";
 import { resolveSavedPromptDraft, type SavedPromptApplyMode } from "@/lib/prompt-templates";
 import type { WorkAttachment } from "@/lib/work-attachment-types";
 import { conversationTimeline, conversationTimelineRows, conversationToolActivityAt, isAuxiliaryEvent, isConversationMessage, withPendingFollowUp, type ConversationActivitySummary, type ConversationTimelineItem } from "@/lib/conversation-activity";
@@ -54,7 +62,10 @@ export type MultiSessionLaneDisplay = {
   label: string;
   engine: PairedWorkLane;
   model?: string | null;
+  fallbackModel?: string | null;
+  contextTier?: string | null;
   reasoningEffort?: string | null;
+  agent?: string | null;
   sessionId: string;
   runId: string | null;
   isLive: boolean;
@@ -403,11 +414,13 @@ export function ConversationTimelineEntries({ timeline, workId, sessionId, lane,
   </>;
 }
 
-export default function SessionConversation({ workId, runId, runtimeEngine, initialLog, initialData, isLive, awaitingRunStart = false, historySync, outputFormat, runActions, workHeader, workActions, notices, runError, panels = [], fileBrowser,
-  paired, lane, visible = true, onLaneControl, onOpenConfiguration, resultFiles }: {
+export default function SessionConversation({ workId, runId, runtimeEngine, defaultEngine, initialSessionSettings, initialLog, initialData, isLive, awaitingRunStart = false, historySync, outputFormat, runActions, workHeader, workActions, notices, runError, panels = [], fileBrowser,
+  paired, lane, visible = true, onLaneControl, onLaneSettingsBaseline, onOpenConfiguration, resultFiles }: {
   workId: string;
   runId: string | null;
   runtimeEngine: "CLI" | "SDK" | "CASEIQ" | null;
+  defaultEngine?: "CLI" | "SDK" | "CASEIQ";
+  initialSessionSettings?: SessionExecutionSettings;
   initialLog: string;
   initialData?: SessionConversationData | null;
   isLive: boolean;
@@ -432,11 +445,13 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     label?: string;
     model?: string | null;
     reasoningEffort?: string | null;
+    settingsControl?: ReactNode;
     sessionId: string;
     terminalResume?: { canOpenLocal: boolean; state: "ready" | "active" | "unavailable" };
   };
   visible?: boolean;
   onLaneControl?(slotKey: string, control: PairedLaneControl): void;
+  onLaneSettingsBaseline?(slotKey: string, settings: SessionExecutionSettings): void;
   onOpenConfiguration?(): void;
   resultFiles?: PairedResultFilesAction;
 }) {
@@ -470,6 +485,11 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
   const [frozenDraft, setFrozenDraft] = useState(false);
   const [submittedView, setSubmittedView] = useState<PairedSessionView>("both");
   const [laneControls, setLaneControls] = useState<Partial<Record<string, PairedLaneControl>>>({});
+  const [laneReportedBaselines, setLaneReportedBaselines] = useState<Partial<Record<string, SessionExecutionSettings>>>({});
+  const [laneSettingsDrafts, setLaneSettingsDrafts] = useState<Partial<Record<string, SessionExecutionSettings>>>({});
+  const [pairedCatalogRequested, setPairedCatalogRequested] = useState(false);
+  const pairedModelCatalog = useCopilotModelCatalog(Boolean(paired && pairedCatalogRequested));
+  const [sessionSettingsDraft, setSessionSettingsDraft] = useState<SessionExecutionSettings | null>(null);
   const [excludedTargets, setExcludedTargets] = useState<ReadonlySet<string>>(() => new Set());
   const pairedAttempt = useRef<PairedAttempt | null>(null);
   const pairSending = useRef(false);
@@ -478,6 +498,22 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       const previous = current[slotKey];
       return previous?.parentRunId === control.parentRunId && previous.blockedReason === control.blockedReason &&
         previous.queued === control.queued ? current : { ...current, [slotKey]: control };
+    });
+  }, []);
+  const recordLaneSettingsBaseline = useCallback((slotKey: string, settings: SessionExecutionSettings) => {
+    setLaneReportedBaselines((current) => {
+      const previous = current[slotKey];
+      if (
+        previous &&
+        previous.model === settings.model &&
+        previous.fallbackModel === settings.fallbackModel &&
+        previous.contextTier === settings.contextTier &&
+        previous.reasoningEffort === settings.reasoningEffort &&
+        previous.agent === settings.agent
+      ) {
+        return current;
+      }
+      return { ...current, [slotKey]: settings };
     });
   }, []);
   const pairedSlots = useMemo<MultiSessionLaneDisplay[]>(() => {
@@ -509,9 +545,20 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       pairedSlots[1].slotKey === "CASEIQ" &&
       pairedSlots[1].engine === "CASEIQ",
   );
+  const effectiveEngine = runtimeEngine ?? defaultEngine ?? "CLI";
+  const sessionSettingsBaseline = useMemo(
+    () => normalizeSessionExecutionSettings(data?.sessionSettings ?? initialSessionSettings),
+    [data?.sessionSettings, initialSessionSettings],
+  );
+  const effectiveSessionSettings = sessionSettingsDraft ?? sessionSettingsBaseline;
+  const pendingExecutionOverrides = useMemo(
+    () => diffSessionExecutionOverrides(sessionSettingsBaseline, effectiveSessionSettings, effectiveEngine),
+    [sessionSettingsBaseline, effectiveSessionSettings, effectiveEngine],
+  );
   const attempt = useRef<{
     requestId: string; text: string; fileIds: string; kind: "steer" | "follow-up" | "queue";
-    runId: string; sessionId: string; expectedParentRunId: string | null | undefined; dispatched: boolean;
+    runId: string; sessionId: string; expectedParentRunId: string | null | undefined;
+    executionOverrides?: SessionExecutionOverrides; dispatched: boolean;
   } | null>(null);
   const [sending, setSending] = useState(false);
   const [steeringUncertain, setSteeringUncertain] = useState<{
@@ -601,6 +648,11 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
           : !matches ? null
             : (isLive ? data.queueBlockedReason : data.blockedReason) ?? "No recorded Session to continue.") });
   }, [laneSlotKey, laneSessionId, onLaneControl, data, runId, conversationReadError, authentication.reserved, isLive]);
+  useEffect(() => {
+    if (!laneSlotKey || !onLaneSettingsBaseline || !data?.sessionSettings) return;
+    if (data.sessionId !== laneSessionId || data.anchorRunId !== runId) return;
+    onLaneSettingsBaseline(laneSlotKey, normalizeSessionExecutionSettings(data.sessionSettings));
+  }, [laneSlotKey, laneSessionId, runId, onLaneSettingsBaseline, data?.sessionId, data?.anchorRunId, data?.sessionSettings]);
   const visibleSlots = pairedViewSlots(pairedView, pairedDescriptors);
   const selectedTargetKeys = useMemo(() => {
     const allowed = new Set(pairedDescriptors.map((slot) => slot.slotKey));
@@ -1024,9 +1076,16 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     if (!frozenDraft && !pairReady) return;
     const selected = targetSlots.flatMap((slot) => {
       const parentRunId = laneControls[slot.slotKey]?.parentRunId;
-      return parentRunId
-        ? [{ lane: slot.engine, ...(isLegacyTwoLane ? {} : { slotKey: slot.slotKey }), expectedParentRunId: parentRunId }]
-        : [];
+      if (!parentRunId) return [];
+      const laneBaseline = laneReportedBaselines[slot.slotKey] ?? normalizeSessionExecutionSettings(slot);
+      const laneDraft = laneSettingsDrafts[slot.slotKey] ?? laneBaseline;
+      const executionOverrides = diffSessionExecutionOverrides(laneBaseline, laneDraft, slot.engine);
+      return [{
+        lane: slot.engine,
+        ...(isLegacyTwoLane ? {} : { slotKey: slot.slotKey }),
+        expectedParentRunId: parentRunId,
+        ...(executionOverrides ? { executionOverrides } : {}),
+      }];
     });
     const previous = pairedAttempt.current;
     const retrying = previous?.attachmentIds !== undefined;
@@ -1072,6 +1131,18 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       refreshTargets();
       setPairedReceipt(receipt);
       pairedAttempt.current = null;
+      const submittedKeys = new Set(frozenTargets.map((item) => item.slotKey ?? item.lane));
+      setLaneSettingsDrafts((current) => {
+        let changed = false;
+        const next: Partial<Record<string, SessionExecutionSettings>> = { ...current };
+        for (const key of submittedKeys) {
+          if (key in next) {
+            delete next[key];
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
       updateDraft(""); attachments.clear(); setFrozenDraft(false);
       router.refresh();
     } catch (reason) {
@@ -1117,12 +1188,15 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
         attempt.current.kind !== kind ||
         attempt.current.runId !== (data?.steeringRunId ?? "") ||
         attempt.current.sessionId !== (data?.sessionId ?? "") ||
-        attempt.current.expectedParentRunId !== expectedParentRunId
+        attempt.current.expectedParentRunId !== expectedParentRunId ||
+        JSON.stringify(attempt.current.executionOverrides ?? null) !== JSON.stringify(pendingExecutionOverrides ?? null)
       )) {
         attempt.current = {
           requestId: window.crypto.randomUUID(), text, fileIds, kind,
           runId: data?.steeringRunId ?? "", sessionId: data?.sessionId ?? "",
-          expectedParentRunId, dispatched: false,
+          expectedParentRunId,
+          executionOverrides: pendingExecutionOverrides,
+          dispatched: false,
         };
       }
       const sendAttempt = attempt.current;
@@ -1191,7 +1265,8 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
       const response = await fetch(`/api/works/${encodeURIComponent(workId)}/follow-up`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: text, expectedParentRunId: sendAttempt.expectedParentRunId, requestId: sendAttempt.requestId, attachmentIds,
-          ...(useQueue ? { queue: true } : {}) }),
+          ...(useQueue ? { queue: true } : {}),
+          ...(sendAttempt.executionOverrides ? { executionOverrides: sendAttempt.executionOverrides } : {}) }),
       });
       const body = await response.json();
       if (!response.ok || typeof body.runId !== "string" || useQueue && (body.queued !== true || body.sessionId !== sendAttempt.sessionId)) {
@@ -1205,6 +1280,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
         requestFollowLatest();
         setPending({ runId: body.runId, text, attachments: savedAttachments, afterOffset: events.at(-1)?.offset ?? -1 });
       }
+      setSessionSettingsDraft(null);
       updateDraft("");
       attachments.clear(); setFrozenDraft(false); attempt.current = null;
       if (!useQueue) window.dispatchEvent(new CustomEvent("workboard:prompt-updated", { detail: { workId } }));
@@ -1536,7 +1612,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     <div id={lane ? `${panelPrefix}-session` : "session-conversation"}
       className={hasWorkspace ? `work-detail-layout min-w-0${paired ? " work-detail-layout-paired" : ""}` : lane ? "work-paired-session" : "min-w-0 space-y-2"}
       style={workspaceStyle}>
-      {lane ? <PairedLaneToolbar lane={lane.kind} label={laneLabel} modelLabel={lane.model} reasoningEffort={lane.reasoningEffort} sessionId={lane.sessionId} headingId={headingId} runActions={runActions}
+      {lane ? <PairedLaneToolbar lane={lane.kind} label={laneLabel} modelLabel={lane.model} reasoningEffort={lane.reasoningEffort} settingsControl={lane.settingsControl} sessionId={lane.sessionId} headingId={headingId} runActions={runActions}
         raw={view === "raw"} hasRun={runId !== null} showLatest={events.length > 0 || pinWindow ? showLatest : undefined}
         newMessages={newPairedMessages} resultFiles={resultFiles}
         terminalResume={laneTerminalResume}
@@ -1624,13 +1700,36 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
               const slot = pairedSlots.find((item) => item.slotKey === slotKey);
               if (!slot) return null;
               const {
-                slotKey: key, label, engine, model, reasoningEffort, sessionId,
+                slotKey: key, label, engine, model, fallbackModel: _fallbackModel, contextTier: _contextTier, reasoningEffort, agent: _agent, sessionId,
                 historySync: laneHistorySync, terminalResume, ...display
               } = slot;
+              void _fallbackModel; void _contextTier; void _agent;
+              const laneBaseline = laneReportedBaselines[key] ?? normalizeSessionExecutionSettings(slot);
+              const laneValue = laneSettingsDrafts[key] ?? laneBaseline;
+              const settingsControl = (
+                <SessionExecutionControls
+                  variant="lane"
+                  engine={engine}
+                  sessionLabel={label}
+                  baseline={laneBaseline}
+                  value={laneValue}
+                  onChange={(next) => setLaneSettingsDrafts((current) => ({ ...current, [key]: next }))}
+                  onReset={() => setLaneSettingsDrafts((current) => {
+                    if (!(key in current)) return current;
+                    const next = { ...current };
+                    delete next[key];
+                    return next;
+                  })}
+                  disabled={sending || frozenDraft}
+                  sharedModelCatalog={pairedModelCatalog}
+                  onRequestCatalog={() => setPairedCatalogRequested(true)}
+                />
+              );
               return <SessionConversation key={sessionId} workId={workId} {...display} runtimeEngine={engine}
                 historySync={laneHistorySync ?? false}
-                lane={{ kind: engine, slotKey: key, label, model, reasoningEffort, sessionId, terminalResume }}
+                lane={{ kind: engine, slotKey: key, label, model, reasoningEffort, settingsControl, sessionId, terminalResume }}
                 visible={shown && activePanel === "conversation"} onLaneControl={recordLaneControl}
+                onLaneSettingsBaseline={recordLaneSettingsBaseline}
                 resultFiles={fileBrowser && hasWorkspace ? { panelId: filesId, open: (opener) => openResultFiles(key, opener) } : undefined}
                 onOpenConfiguration={engine === "CASEIQ" ? () => setSelectedPanel("mcp", sessionId) : undefined} />;
             }} />
@@ -1753,9 +1852,21 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
               </p>}
             </> : <>
               {composerNotices}
-              <label htmlFor="session-follow-up" className="mb-1 block text-xs font-semibold text-neutral-300">
-                {steeringRequestState ? "Steering status / repair" : "Follow Up"}
-              </label>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="session-follow-up" className="text-xs font-semibold text-neutral-300">
+                  {steeringRequestState ? "Steering status / repair" : "Follow Up"}
+                </label>
+                <SessionExecutionControls
+                  variant="bar"
+                  engine={effectiveEngine}
+                  baseline={sessionSettingsBaseline}
+                  value={effectiveSessionSettings}
+                  onChange={setSessionSettingsDraft}
+                  onReset={() => setSessionSettingsDraft(null)}
+                  disabled={sending || frozenDraft || steeringRequestState !== null}
+                  steerable={canSteer}
+                />
+              </div>
             </>}
             <textarea id="session-follow-up" ref={textarea} value={draft} onChange={(event) => {
               updateDraft(event.target.value);

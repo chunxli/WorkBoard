@@ -10,6 +10,10 @@ import {
   resolveWorkCliOutputOptions,
   resolveFollowUpExecutionSettings,
 } from "./work-executor";
+import {
+  diffSessionExecutionOverrides,
+  sessionExecutionOverridesSchema,
+} from "./session-execution-settings";
 
 const work = {
   defaultEngine: "SDK" as const,
@@ -98,6 +102,95 @@ describe("Follow Up Run settings", () => {
       outputFormat: "text",
       timeoutSeconds: 900,
     });
+  });
+
+  it("applies explicit per-session overrides on top of parent Run settings and clears incompatible fallback models", () => {
+    const parent = {
+      engine: "CLI" as const,
+      agent: "planner",
+      model: "claude-sonnet-4.6",
+      fallbackModel: "gpt-5.4",
+      contextTier: "default",
+      reasoningEffort: "medium",
+      permissionMode: "default",
+      outputFormat: "json",
+      timeoutSeconds: 600,
+    };
+
+    expect(
+      resolveFollowUpExecutionSettings(work, parent, {
+        model: "gpt-5.4",
+        reasoningEffort: "xhigh",
+        contextTier: "long_context",
+        agent: "reviewer",
+      }),
+    ).toEqual({
+      engine: "CLI",
+      agent: "reviewer",
+      model: "gpt-5.4",
+      fallbackModel: null,
+      contextTier: "long_context",
+      reasoningEffort: "xhigh",
+      permissionMode: "default",
+      outputFormat: "json",
+      timeoutSeconds: 600,
+    });
+
+    // Explicitly switching back to Auto (null) clears fallbackModel too.
+    expect(
+      resolveFollowUpExecutionSettings(work, parent, {
+        model: null,
+        reasoningEffort: null,
+      }),
+    ).toMatchObject({
+      model: null,
+      fallbackModel: null,
+      reasoningEffort: null,
+      agent: "planner",
+    });
+
+    // SDK ignores CLI-only fallbackModel and agent overrides.
+    expect(
+      resolveFollowUpExecutionSettings(
+        work,
+        { ...parent, engine: "SDK", agent: null, fallbackModel: null },
+        { model: "gpt-5.4", reasoningEffort: "high", agent: "ignored", fallbackModel: "claude-sonnet-4.6" },
+      ),
+    ).toMatchObject({
+      engine: "SDK",
+      model: "gpt-5.4",
+      reasoningEffort: "high",
+      agent: null,
+      fallbackModel: null,
+    });
+  });
+
+  it("diffs session execution overrides cleanly and rejects matching fallbackModel", () => {
+    const baseline = {
+      model: "claude-sonnet-4.6",
+      fallbackModel: "gpt-5.4",
+      contextTier: null,
+      reasoningEffort: "medium" as const,
+      agent: null,
+    };
+    expect(diffSessionExecutionOverrides(baseline, baseline, "CLI")).toBeUndefined();
+    expect(
+      diffSessionExecutionOverrides(
+        baseline,
+        { ...baseline, model: "gpt-5.4", reasoningEffort: "high" },
+        "CLI",
+      ),
+    ).toEqual({
+      model: "gpt-5.4",
+      fallbackModel: null,
+      reasoningEffort: "high",
+    });
+    expect(
+      sessionExecutionOverridesSchema.safeParse({
+        model: "gpt-5.4",
+        fallbackModel: "gpt-5.4",
+      }).success,
+    ).toBe(false);
   });
 
   it("shares the session queue key between initial Work and Follow Up Runs", () => {

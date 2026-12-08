@@ -69,9 +69,15 @@ try {
             $copilotCommand = $resolved
         }
         else {
-            $copilotCommand = Get-Command copilot -CommandType Application -ErrorAction Stop |
+            $exeCandidates = @(Get-Command copilot -CommandType Application -ErrorAction Stop |
                 Where-Object { $_.Source -match '\.(exe|com)$' } |
-                Select-Object -First 1 -ExpandProperty Source
+                Select-Object -ExpandProperty Source)
+            $copilotCommand = $exeCandidates |
+                Where-Object { $_ -notmatch '[\\/]bin[\\/]copilot-shim[\\/]copilot(\.exe)?$' } |
+                Select-Object -First 1
+            if (-not $copilotCommand) {
+                $copilotCommand = $exeCandidates | Select-Object -First 1
+            }
         }
     }
     if (-not $copilotCommand) {

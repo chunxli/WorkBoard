@@ -18,6 +18,7 @@ import { readWorkPrompt } from "@/lib/work-files";
 import { parseWorkAttachments, readInitialWorkAttachments, resolveWorkAttachments, WorkAttachmentError } from "@/lib/work-attachments";
 import type { WorkAttachment } from "@/lib/work-attachment-types";
 import { executeWorkRun, resolveFollowUpExecutionSettings } from "@/lib/work-executor";
+import type { SessionExecutionOverrides } from "@/lib/session-execution-settings";
 import {
   getWorkRunQueueKey, getWorkQueueBlockedReason, orderPendingWorkRuns, QUEUED_FOLLOW_UP_MODE,
 } from "@/lib/work-run-queue";
@@ -97,8 +98,9 @@ function slotRunData(options: {
   parent?: Run;
   queue?: boolean;
   useSlotConfig?: boolean;
+  executionOverrides?: SessionExecutionOverrides;
 }): Prisma.RunCreateManyInput {
-  const { work, slot, id, prompt, attachments, parent, queue, useSlotConfig } = options;
+  const { work, slot, id, prompt, attachments, parent, queue, useSlotConfig, executionOverrides } = options;
   const executionPath = workSessionSlotWorkspacePath(work.directoryPath, slot);
   const settingsSource = useSlotConfig
     ? {
@@ -112,7 +114,7 @@ function slotRunData(options: {
         timeoutSeconds: slot.timeoutSeconds,
       }
     : work;
-  const settings = resolveFollowUpExecutionSettings(settingsSource, parent ?? null);
+  const settings = resolveFollowUpExecutionSettings(settingsSource, parent ?? null, executionOverrides);
   return {
     ...settings,
     id,
@@ -263,7 +265,11 @@ function resolveRequestedTargets(work: OwnedWork, request: PairedWorkFollowUp) {
     if (!slot || slot.engine !== target.lane) {
       throw new WorkPairError(`Selected Session "${key}" is not part of this Work.`);
     }
-    return { slot, expectedParentRunId: target.expectedParentRunId };
+    return {
+      slot,
+      expectedParentRunId: target.expectedParentRunId,
+      executionOverrides: target.executionOverrides,
+    };
   });
 }
 
@@ -279,8 +285,13 @@ async function admitPairedFollowUp(work: OwnedWork, request: PairedWorkFollowUp)
   if (conflicts.some(({ id }) => !activeIds.has(id))) {
     throw new WorkPairError("Wait for the other Run using this Work directory to finish.");
   }
-  const parents: Array<{ slot: ResolvedWorkSessionSlot; parent: Run; queue: boolean }> = [];
-  for (const { slot, expectedParentRunId } of resolvedTargets) {
+  const parents: Array<{
+    slot: ResolvedWorkSessionSlot;
+    parent: Run;
+    queue: boolean;
+    executionOverrides?: SessionExecutionOverrides;
+  }> = [];
+  for (const { slot, expectedParentRunId, executionOverrides } of resolvedTargets) {
     const sessionId = slot.sessionId;
     const label = slot.label;
     const laneActive = active.filter((run) => run.copilotSessionId === sessionId);
@@ -321,13 +332,13 @@ async function admitPairedFollowUp(work: OwnedWork, request: PairedWorkFollowUp)
       const activity = await getTerminalSessionActivity(sessionId, null);
       if (activity.active || activity.starting) throw new WorkPairError(`Close ${label}'s Terminal before sending.`);
     }
-    parents.push({ slot, parent, queue: laneActive.length > 0 });
+    parents.push({ slot, parent, queue: laneActive.length > 0, executionOverrides });
   }
   const attachments = request.attachmentIds.length
     ? await resolveWorkAttachments(work, request.requestId, request.attachmentIds, true)
     : [];
   return prisma.$transaction(
-    parents.map(({ slot, parent, queue }) =>
+    parents.map(({ slot, parent, queue, executionOverrides }) =>
       prisma.run.create({
         data: slotRunData({
           work,
@@ -335,6 +346,7 @@ async function admitPairedFollowUp(work: OwnedWork, request: PairedWorkFollowUp)
           parent,
           queue,
           useSlotConfig,
+          executionOverrides,
           id: pairedFollowUpId(workId, request.requestId, slot.slotKey),
           prompt: request.prompt,
           attachments,
@@ -357,17 +369,51 @@ export async function sendPairedFollowUp(userId: string, workId: string, request
     const ids = allSlotKeys.map((key) => pairedFollowUpId(workId, request.requestId, key));
     const existing = await prisma.run.findMany({ where: { id: { in: ids } } });
     if (existing.length) {
+      const parentIds = existing.map((run) => run.resumedFromRunId).filter((id): id is string => Boolean(id));
+      const existingParents = parentIds.length
+        ? new Map((await prisma.run.findMany({ where: { id: { in: parentIds } } })).map((parent) => [parent.id, parent]))
+        : new Map<string, Run>();
+      const useSlotConfig = Boolean(work.sessionSlots && work.sessionSlots.length > 0);
       if (
         existing.length !== resolvedTargets.length ||
         existing.some((run) => {
           const matched = resolvedTargets.find(({ slot }) => pairedFollowUpId(workId, request.requestId, slot.slotKey) === run.id);
-          return (
+          if (
             !matched ||
             run.trigger !== "FOLLOW_UP" ||
             run.copilotSessionId !== matched.slot.sessionId ||
             run.resumedFromRunId !== matched.expectedParentRunId ||
             run.promptSnapshot !== request.prompt ||
             JSON.stringify(parseWorkAttachments(run.attachmentsJson).map(({ id }) => id)) !== JSON.stringify(request.attachmentIds)
+          ) {
+            return true;
+          }
+          if (!matched.executionOverrides) return false;
+          const settingsSource = useSlotConfig
+            ? {
+                agent: matched.slot.agent,
+                model: matched.slot.model,
+                fallbackModel: matched.slot.fallbackModel,
+                contextTier: matched.slot.contextTier,
+                reasoningEffort: matched.slot.reasoningEffort,
+                permissionMode: matched.slot.permissionMode,
+                outputFormat: matched.slot.outputFormat,
+                timeoutSeconds: matched.slot.timeoutSeconds,
+              }
+            : work;
+          const expectedSettings = resolveFollowUpExecutionSettings(
+            settingsSource,
+            run.resumedFromRunId ? existingParents.get(run.resumedFromRunId) ?? null : null,
+            matched.executionOverrides,
+          );
+          return (
+            run.model !== expectedSettings.model ||
+            run.fallbackModel !== expectedSettings.fallbackModel ||
+            run.agent !== expectedSettings.agent ||
+            (run.status === "PENDING" && (
+              run.contextTier !== expectedSettings.contextTier ||
+              run.reasoningEffort !== expectedSettings.reasoningEffort
+            ))
           );
         })
       ) {

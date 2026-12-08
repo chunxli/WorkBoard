@@ -9,7 +9,7 @@ Work Board is a local-first Copilot workspace: choose a folder, describe a task,
 | 中文 | English |
 | --- | --- |
 | 安装 Git 和 Node.js，推荐 **Node.js 24 LTS**（包含 npm）。 | Install Git and Node.js; **Node.js 24 LTS** with npm is recommended. |
-| 安装 [GitHub Copilot CLI](https://github.com/github/copilot-cli)，确保终端可以运行 `copilot`，并使用有 Copilot 访问权限的账号完成登录。 | Install [GitHub Copilot CLI](https://github.com/github/copilot-cli), make sure `copilot` is on your PATH, and sign in with an account that has Copilot access. |
+| 安装 [GitHub Copilot CLI](https://github.com/github/copilot-cli)（支持 WinGet、Homebrew、安装脚本、Scoop/Chocolatey 以及全局 npm/pnpm/yarn/Bun/Volta `@github/copilot`，也可用 `WORKBOARD_COPILOT_CLI_PATH` 指定路径），确保终端可以运行 `copilot`，并使用有 Copilot 访问权限的账号完成登录。 | Install [GitHub Copilot CLI](https://github.com/github/copilot-cli) (supports WinGet, Homebrew, install script, Scoop/Chocolatey, and global npm/pnpm/yarn/Bun/Volta `@github/copilot`, or set `WORKBOARD_COPILOT_CLI_PATH`), make sure `copilot` is on your PATH, and sign in with an account that has Copilot access. |
 
 ```sh
 copilot login
