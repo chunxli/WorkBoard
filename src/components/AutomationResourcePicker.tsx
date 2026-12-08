@@ -355,6 +355,11 @@ export default function AutomationResourcePicker({
 
       {browsing && (
         <FolderBrowserModal
+          initialPath={
+            draft.sourceType === "LOCAL_PATH" || !/^(?:https?|ssh):\/\//i.test(draft.location.trim())
+              ? draft.location
+              : undefined
+          }
           onClose={() => setBrowsing(false)}
           onSelect={(selectedPath) => {
             updateLocation(selectedPath);

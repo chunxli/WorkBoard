@@ -1,6 +1,7 @@
 import type { Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { classifyDirectoryEntry } from "@/lib/fs-entry-kind";
 import { isProtectedHostSecretPath } from "@/lib/native-runtime-paths";
 
 const PAGE_SIZE = 200;
@@ -52,17 +53,23 @@ export async function listWorkDirectory(directoryPath: string, relativePath: str
   if (!Number.isSafeInteger(offset) || offset < 0) throw new WorkDirectoryError("Invalid directory page.", 400);
   const { resolved, info } = await resolveEntry(directoryPath, relativePath);
   if (!info.isDirectory()) throw new WorkDirectoryError("The requested entry is not a folder.", 400);
-  const entries = (await readdir(resolved, { withFileTypes: true })).filter((entry) =>
-    !isProtectedHostSecretPath(path.join(resolved, entry.name))).map((entry) => {
-    const kind = /[\u0000-\u001f\u007f\\:]/.test(entry.name) || entry.isSymbolicLink()
-      ? "unsupported" : entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "unsupported";
-    return {
-      name: entry.name,
-      path: [...safeSegments(relativePath), entry.name].join("/"),
-      absolutePath: kind === "unsupported" ? null : path.join(resolved, entry.name),
-      kind,
-    };
-  }).sort((left, right) =>
+  const rawEntries = (await readdir(resolved, { withFileTypes: true })).filter((entry) =>
+    !isProtectedHostSecretPath(path.join(resolved, entry.name)));
+  const parentSegments = safeSegments(relativePath);
+  const entries = (await Promise.all(
+    rawEntries.map(async (entry) => {
+      const fullPath = path.join(resolved, entry.name);
+      const invalidName = /[\u0000-\u001f\u007f\\:]/.test(entry.name);
+      const classified = invalidName ? "other" : await classifyDirectoryEntry(fullPath, entry);
+      const kind = classified === "directory" ? "directory" : classified === "file" ? "file" : "unsupported";
+      return {
+        name: entry.name,
+        path: [...parentSegments, entry.name].join("/"),
+        absolutePath: kind === "unsupported" ? null : fullPath,
+        kind,
+      };
+    }),
+  )).sort((left, right) =>
     Number(right.kind === "directory") - Number(left.kind === "directory") ||
     left.name.localeCompare(right.name, undefined, { numeric: true }));
   const nextOffset = offset + PAGE_SIZE < entries.length ? offset + PAGE_SIZE : null;

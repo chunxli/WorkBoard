@@ -3,6 +3,7 @@ import { readdir, access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { localHostFilesystemAllowedForRequest } from "@/lib/local-terminal-policy";
+import { classifyDirectoryEntry } from "@/lib/fs-entry-kind";
 import { isDisallowedUncPath, isProtectedHostSecretPath, stripWin32DevicePrefix } from "@/lib/native-runtime-paths";
 import { getSessionUserId } from "@/lib/session";
 
@@ -76,9 +77,16 @@ export async function GET(req: NextRequest) {
     const visibleNames = names.filter(
       (entry) => !isProtectedHostSecretPath(path.join(current, entry.name)),
     );
-    const entries = visibleNames
-      .filter((d) => d.isDirectory())
-      .map((d) => ({ name: d.name, path: path.join(current, d.name) }))
+    const classified = await Promise.all(
+      visibleNames.map(async (entry) => {
+        const fullPath = path.join(current, entry.name);
+        const kind = await classifyDirectoryEntry(fullPath, entry);
+        return { name: entry.name, path: fullPath, kind };
+      }),
+    );
+    const entries = classified
+      .filter((item) => item.kind === "directory")
+      .map((item) => ({ name: item.name, path: item.path }))
       .sort((a, b) => a.name.localeCompare(b.name));
     const parentDir = path.dirname(current);
     return NextResponse.json({
@@ -87,18 +95,25 @@ export async function GET(req: NextRequest) {
       entries,
       roots,
       ...(includeFiles === "1" ? {
-        items: visibleNames.map((entry) => ({
-          name: entry.name,
-          path: path.join(current, entry.name),
-          kind: entry.isSymbolicLink() ? "reference" : entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "reference",
+        items: classified.map((item) => ({
+          name: item.name,
+          path: item.path,
+          kind: item.kind === "directory" ? "directory" : item.kind === "file" ? "file" : "reference",
         })).sort((left, right) =>
           Number(right.kind === "directory") - Number(left.kind === "directory") ||
           left.name.localeCompare(right.name)),
       } : {}),
     }, { headers });
   } catch (err) {
+    const parentDir = path.dirname(current);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to read directory", current, roots },
+      {
+        error: err instanceof Error ? err.message : "Failed to read directory",
+        current,
+        parent: parentDir !== current ? parentDir : null,
+        entries: [],
+        roots,
+      },
       { status: 400, headers }
     );
   }

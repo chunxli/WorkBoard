@@ -48,12 +48,14 @@ export default function RootDirectoryPicker({
   userId,
   initialRoots,
   selectedPath,
+  browseTarget,
   canOpenExplorer,
   onSelect,
 }: {
   userId: string;
   initialRoots: RootDirectoryOption[];
   selectedPath: string;
+  browseTarget?: { path: string; nonce: number } | null;
   canOpenExplorer: boolean;
   onSelect: (path: string) => void;
 }) {
@@ -72,8 +74,16 @@ export default function RootDirectoryPicker({
   const [restoring, setRestoring] = useState(true);
   const browseRequest = useRef(0);
   const restoredPreference = useRef<string | null>(null);
+  const lastHandledBrowseNonce = useRef(0);
   const preferenceKey = `workboard:last-root:${userId}`;
   const selectedRoot = roots.find((root) => root.path === rootPath) ?? null;
+  const isCustomBrowsedPath = Boolean(
+    browsePath &&
+    !roots.some((root) => comparablePath(root.path) === comparablePath(browsePath)) &&
+    comparablePath(browsePath) !== comparablePath(rootPath) &&
+    !comparablePath(browsePath).startsWith(`${comparablePath(rootPath)}${browsePath.includes("\\") ? "\\" : "/"}`),
+  );
+  const dropdownValue = isCustomBrowsedPath ? browsePath : rootPath;
   const shortcutPath = selectedPath.trim() || browsePath;
   const shortcutAlreadySaved = roots.some(
     (root) => comparablePath(root.path) === comparablePath(shortcutPath)
@@ -171,6 +181,23 @@ export default function RootDirectoryPicker({
     };
   }, [browsePath, refreshKey]);
 
+  useEffect(() => {
+    if (!browseTarget || browseTarget.nonce === lastHandledBrowseNonce.current) return;
+    const targetPath = browseTarget.path.trim();
+    if (!targetPath) return;
+    const timer = setTimeout(() => {
+      if (browseTarget.nonce === lastHandledBrowseNonce.current) return;
+      lastHandledBrowseNonce.current = browseTarget.nonce;
+      const matchedRoot = roots.find((root) => comparablePath(root.path) === comparablePath(targetPath));
+      if (matchedRoot) {
+        setRootPath(matchedRoot.path);
+      }
+      navigateBrowser(targetPath);
+      setCreatingFolder(false);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [browseTarget, roots]);
+
   async function openExplorer(path: string) {
     setOpeningPath(path);
     setError(null);
@@ -252,11 +279,14 @@ export default function RootDirectoryPicker({
         <FolderRoot size={15} className="ml-1 text-emerald-400" aria-hidden="true" />
         <select
           aria-label="Common root directory"
-          value={rootPath}
+          value={dropdownValue}
           disabled={restoring}
           onChange={(event) => selectRoot(event.target.value)}
           className="min-h-8 min-w-0 flex-1 rounded border border-neutral-700 bg-neutral-900 px-2 text-xs text-neutral-300"
         >
+          {isCustomBrowsedPath && (
+            <option value={browsePath}>{directoryName(browsePath)}</option>
+          )}
           {roots.map((root) => (
             <option key={root.id} value={root.path}>{root.label}</option>
           ))}
@@ -298,7 +328,7 @@ export default function RootDirectoryPicker({
             {openingPath === browsePath ? <LoaderCircle size={14} className="animate-spin" aria-hidden="true" /> : <FolderOpen size={14} aria-hidden="true" />}
           </button>
         )}
-        {!selectedRoot?.builtIn && (
+        {!isCustomBrowsedPath && selectedRoot && !selectedRoot.builtIn && (
           <button
             type="button"
             onClick={() => void removeRoot()}

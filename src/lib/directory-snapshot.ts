@@ -125,7 +125,6 @@ export async function captureDirectorySnapshot(
     const children = await readdir(directoryPath, { withFileTypes: true });
     children.sort((left, right) => left.name.localeCompare(right.name));
     for (const child of children) {
-      if (child.isDirectory() && IGNORED_DIRECTORY_NAMES.has(child.name.toLowerCase())) continue;
       const absolutePath = path.join(directoryPath, child.name);
       if (isPrivateRuntimePath(absolutePath) || isProtectedHostSecretPath(absolutePath)) continue;
       const relativePath = path.join(relativeDirectory, child.name).replaceAll("\\", "/");
@@ -140,6 +139,7 @@ export async function captureDirectorySnapshot(
           text: target,
         };
       } else if (info.isDirectory()) {
+        if (IGNORED_DIRECTORY_NAMES.has(child.name.toLowerCase())) continue;
         await visit(absolutePath, relativePath);
       } else if (info.isFile()) {
         const prior = previous?.entries[relativePath];

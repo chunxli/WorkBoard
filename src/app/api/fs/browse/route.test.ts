@@ -76,6 +76,29 @@ describe("optional immediate file metadata for the directory browser", () => {
     expect(mocks.readdir).toHaveBeenCalledExactlyOnceWith(directory, { withFileTypes: true });
   });
 
+  it("includes Windows cloud-reparse directories (e.g. OneDrive) where dirent reports symlink but lstat reports a regular directory", async () => {
+    const cloudDir = path.join(directory, "OneDrive - Microsoft");
+    await mkdir(cloudDir, { recursive: true });
+    const original = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    mocks.readdir.mockImplementationOnce(async (target: Parameters<typeof original.readdir>[0], opts: Parameters<typeof original.readdir>[1]) => {
+      const realEntries = await original.readdir(target, opts as { withFileTypes: true });
+      return realEntries.map((entry) =>
+        entry.name === "OneDrive - Microsoft"
+          ? Object.assign(Object.create(Object.getPrototypeOf(entry)), entry, {
+              name: entry.name,
+              isDirectory: () => false,
+              isFile: () => false,
+              isSymbolicLink: () => true,
+            })
+          : entry,
+      );
+    });
+
+    const body = await (await list("1")).json();
+    expect(body.entries).toContainEqual({ name: "OneDrive - Microsoft", path: cloudDir });
+    expect(body.items).toContainEqual({ name: "OneDrive - Microsoft", path: cloudDir, kind: "directory" });
+  });
+
   it("distinguishes empty directories, invalid options and read errors", async () => {
     const empty = path.join(root, "empty");
     await mkdir(empty);

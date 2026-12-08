@@ -85,6 +85,7 @@ export default function WorkPathShortcutsSettings({ shortcuts }: { shortcuts: Sh
       {error && <p role="alert" className="text-sm text-red-400">{error}</p>}
       {browsing && (
         <FolderBrowserModal
+          initialPath={rootPath}
           onClose={() => setBrowsing(false)}
           onSelect={(selected) => {
             setRootPath(selected);

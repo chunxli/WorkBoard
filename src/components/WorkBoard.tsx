@@ -177,6 +177,7 @@ export default function WorkBoard({
   const primaryExecutionSettings = launchSessions[0]?.settings ?? defaultExecutionSettings;
   const isMultiSessionLaunch = launchSessions.length >= 2;
   const [browsingDirectory, setBrowsingDirectory] = useState(false);
+  const [browseTarget, setBrowseTarget] = useState<{ path: string; nonce: number } | null>(null);
   const [copyConfirmationPath, setCopyConfirmationPath] = useState<string | null>(null);
   const [copyingFolder, setCopyingFolder] = useState(false);
   const [copiedFolderPath, setCopiedFolderPath] = useState<string | null>(null);
@@ -746,6 +747,7 @@ export default function WorkBoard({
               userId={userId}
               initialRoots={shortcuts}
               selectedPath={directoryPath}
+              browseTarget={browseTarget}
               canOpenExplorer={canOpenExplorer}
               onSelect={selectDirectoryPath}
             />
@@ -1051,9 +1053,11 @@ export default function WorkBoard({
 
       {browsingDirectory && (
         <FolderBrowserModal
+          initialPath={directoryPath}
           onClose={() => setBrowsingDirectory(false)}
           onSelect={(selectedPath) => {
             selectDirectoryPath(selectedPath);
+            setBrowseTarget((prev) => ({ path: selectedPath, nonce: (prev?.nonce ?? 0) + 1 }));
             setBrowsingDirectory(false);
           }}
         />

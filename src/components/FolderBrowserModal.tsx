@@ -1,8 +1,8 @@
 "use client";
 
 import { createPortal } from "react-dom";
-import { useEffect, useId, useState } from "react";
-import { ArrowUp, Check, Folder, FolderPlus, HardDrive, X } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { ArrowUp, Check, CornerDownLeft, Folder, FolderPlus, HardDrive, X } from "lucide-react";
 import CreateFolderControl from "@/components/CreateFolderControl";
 
 interface BrowseEntry {
@@ -18,35 +18,82 @@ interface BrowseResponse {
   error?: string;
 }
 
+export function normalizeBrowsePathInput(raw: string | undefined | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export default function FolderBrowserModal({
+  initialPath,
   onSelect,
   onClose,
 }: {
+  initialPath?: string;
   onSelect: (path: string) => void;
   onClose: () => void;
 }) {
+  const initialTarget = normalizeBrowsePathInput(initialPath);
   const [data, setData] = useState<BrowseResponse | null>(null);
+  const [pathInput, setPathInput] = useState(initialTarget);
   const [loading, setLoading] = useState(true);
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const requestSeq = useRef(0);
+  const inputDirtyRef = useRef(false);
   const titleId = useId();
   const portalTarget = typeof document === "undefined" ? null : document.body;
 
-  async function load(dirPath?: string) {
+  const load = useCallback(async (dirPath?: string, options?: { fromMount?: boolean }) => {
+    const seq = ++requestSeq.current;
+    const target = normalizeBrowsePathInput(dirPath);
+    if (!options?.fromMount) {
+      inputDirtyRef.current = false;
+      if (target) setPathInput(target);
+    }
     setLoading(true);
     setCreatingFolder(false);
     try {
-      const url = dirPath ? `/api/fs/browse?path=${encodeURIComponent(dirPath)}` : "/api/fs/browse";
-      const res = await fetch(url);
-      setData(await res.json());
+      const url = target ? `/api/fs/browse?path=${encodeURIComponent(target)}` : "/api/fs/browse";
+      const res = await fetch(url, { cache: "no-store" });
+      const body = (await res.json()) as BrowseResponse;
+      if (requestSeq.current !== seq) return;
+      setData({
+        current: body.current ?? null,
+        parent: body.parent ?? null,
+        entries: Array.isArray(body.entries) ? body.entries : [],
+        roots: Array.isArray(body.roots) ? body.roots : [],
+        ...(body.error ? { error: body.error } : {}),
+      });
+      if (!inputDirtyRef.current && body.current && (!body.error || !target)) {
+        setPathInput(body.current);
+      }
+    } catch {
+      if (requestSeq.current !== seq) return;
+      setData((prev) => ({
+        current: prev?.current ?? (target || null),
+        parent: prev?.parent ?? null,
+        entries: [],
+        roots: prev?.roots ?? [],
+        error: "无法读取该目录，请检查路径是否正确。",
+      }));
     } finally {
-      setLoading(false);
+      if (requestSeq.current === seq) setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
-    const id = setTimeout(() => load(), 0);
+    const id = setTimeout(() => {
+      void load(initialTarget || undefined, { fromMount: true });
+    }, 0);
     return () => clearTimeout(id);
-  }, []);
+  }, [initialTarget, load]);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
@@ -75,7 +122,7 @@ export default function FolderBrowserModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="ui-panel flex h-[min(42rem,calc(100dvh-1.5rem))] w-full max-w-lg flex-col overflow-hidden shadow-2xl shadow-black/60 sm:h-[min(42rem,calc(100dvh-3rem))]"
+        className="flex h-[min(42rem,calc(100dvh-1.5rem))] w-full max-w-lg flex-col overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--surface)] shadow-2xl shadow-black/60 sm:h-[min(42rem,calc(100dvh-3rem))]"
       >
         <div className="flex items-center justify-between border-b border-neutral-800 px-4 py-3.5">
           <h3 id={titleId} className="flex items-center gap-2 text-sm font-bold">
@@ -98,7 +145,7 @@ export default function FolderBrowserModal({
             >
               <FolderPlus size={15} aria-hidden="true" />
             </button>
-            <button onClick={onClose} aria-label="关闭" title="关闭" className="grid size-8 place-items-center rounded-md text-neutral-500 hover:bg-neutral-800 hover:text-white">
+            <button type="button" onClick={onClose} aria-label="关闭" title="关闭" className="grid size-8 place-items-center rounded-md text-neutral-500 hover:bg-neutral-800 hover:text-white">
               <X size={15} aria-hidden="true" />
             </button>
           </div>
@@ -106,9 +153,35 @@ export default function FolderBrowserModal({
 
         <div className="flex min-h-0 flex-1 flex-col p-4">
 
-        <p className="mb-3 truncate rounded-md border border-neutral-800 bg-neutral-950 px-3 py-2 font-mono text-xs text-neutral-300">
-          {data?.current ?? "..."}
-        </p>
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            const target = normalizeBrowsePathInput(pathInput);
+            void load(target || undefined);
+          }}
+          className="mb-3 flex items-center gap-2"
+        >
+          <input
+            type="text"
+            aria-label="文件夹路径"
+            value={pathInput}
+            onChange={(event) => {
+              inputDirtyRef.current = true;
+              setPathInput(event.target.value);
+            }}
+            placeholder="输入路径并按 Enter 跳转，例如 C:\Users\..."
+            className="ui-input min-h-9 min-w-0 flex-1 px-3 py-1.5 font-mono text-xs"
+          />
+          <button
+            type="submit"
+            aria-label="跳转到该目录"
+            title="跳转到该目录"
+            className="ui-secondary-button min-h-9 shrink-0 px-3 py-1.5 text-xs font-semibold"
+          >
+            <CornerDownLeft size={13} aria-hidden="true" />
+            跳转
+          </button>
+        </form>
 
         {creatingFolder && data?.current && (
           <div className="mb-3 overflow-hidden rounded-md border border-neutral-800">
@@ -123,8 +196,9 @@ export default function FolderBrowserModal({
         <div className="mb-2 flex flex-wrap gap-1.5">
           {data?.roots.map((root) => (
             <button
+              type="button"
               key={root.path}
-              onClick={() => load(root.path)}
+              onClick={() => void load(root.path)}
               className="inline-flex items-center gap-1.5 rounded-md border border-neutral-700 px-2.5 py-1.5 text-xs text-neutral-300 hover:bg-neutral-800"
             >
               <HardDrive size={13} aria-hidden="true" />
@@ -135,13 +209,28 @@ export default function FolderBrowserModal({
 
         <div className="min-h-40 flex-1 overflow-y-auto rounded-md border border-neutral-800 bg-neutral-950/40">
           {loading && <p className="p-3 text-sm text-neutral-500">加载中...</p>}
-          {!loading && data?.error && <p className="p-3 text-sm text-red-400">{data.error}</p>}
+          {!loading && data?.error && (
+            <div className="space-y-2 p-3 text-sm">
+              <p role="alert" className="text-red-400">{data.error}</p>
+              {data.parent && (
+                <button
+                  type="button"
+                  onClick={() => void load(data.parent!)}
+                  className="ui-secondary-button min-h-8 px-2.5 py-1 text-xs"
+                >
+                  <ArrowUp size={13} aria-hidden="true" />
+                  前往上一级 ({data.parent})
+                </button>
+              )}
+            </div>
+          )}
           {!loading && data && !data.error && (
             <ul className="divide-y divide-neutral-800 text-sm">
               {data.parent && (
                 <li>
                   <button
-                    onClick={() => load(data.parent!)}
+                    type="button"
+                    onClick={() => void load(data.parent!)}
                     className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-neutral-300 hover:bg-neutral-800"
                   >
                     <ArrowUp size={14} aria-hidden="true" />
@@ -152,7 +241,8 @@ export default function FolderBrowserModal({
               {data.entries.map((entry) => (
                 <li key={entry.path}>
                   <button
-                    onClick={() => load(entry.path)}
+                    type="button"
+                    onClick={() => void load(entry.path)}
                     className="flex w-full items-center gap-2 px-3 py-2.5 text-left hover:bg-neutral-800"
                   >
                     <Folder size={14} className="text-emerald-500" aria-hidden="true" />
@@ -170,14 +260,16 @@ export default function FolderBrowserModal({
         </div>
         <div className="flex justify-end gap-2 border-t border-neutral-800 bg-neutral-950/30 px-4 py-3">
           <button
+            type="button"
             onClick={onClose}
             className="ui-secondary-button"
           >
             取消
           </button>
           <button
-            onClick={() => data?.current && onSelect(data.current)}
-            disabled={!data?.current}
+            type="button"
+            onClick={() => data?.current && !data.error && onSelect(data.current)}
+            disabled={loading || !data?.current || Boolean(data.error)}
             className="ui-primary-button"
           >
             <Check size={15} aria-hidden="true" />

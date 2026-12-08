@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { classifyDirectoryEntry } from "@/lib/fs-entry-kind";
 import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 import {
   isDisallowedUncPath,
@@ -311,9 +312,18 @@ export async function listDirectoryPromptFiles(
   }
 
   const entries = await readdir(directory, { withFileTypes: true });
-  const promptFiles = entries.filter(
-    (entry) => entry.isFile() && READABLE_PROMPT_FILE_PATTERN.test(entry.name)
-  );
+  const promptFiles = (
+    await Promise.all(
+      entries
+        .filter((entry) => READABLE_PROMPT_FILE_PATTERN.test(entry.name))
+        .map(async (entry) => ({
+          entry,
+          kind: await classifyDirectoryEntry(path.join(directory, entry.name), entry),
+        })),
+    )
+  )
+    .filter((item) => item.kind === "file")
+    .map((item) => item.entry);
   const files = await Promise.all(
     promptFiles.map(async (entry) => {
       const fileInfo = await stat(getReadablePromptPath(directory, entry.name));
@@ -453,8 +463,9 @@ async function copyDirectoryEntries(
 ): Promise<void> {
   await mkdir(destination, { recursive: true });
   for (const entry of await readdir(source, { withFileTypes: true })) {
-    if (excludedNames.has(entry.name) || entry.isSymbolicLink()) continue;
+    if (excludedNames.has(entry.name)) continue;
     const candidateSource = path.join(source, entry.name);
+    if ((await classifyDirectoryEntry(candidateSource, entry)) === "symlink") continue;
     if (!(await shouldCopyCandidatePath(candidateSource))) continue;
     await cp(candidateSource, path.join(destination, entry.name), {
       recursive: true,

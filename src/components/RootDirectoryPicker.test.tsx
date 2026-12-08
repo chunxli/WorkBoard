@@ -68,10 +68,15 @@ const fetchMock = vi.fn<typeof fetch>();
 let tree: ReactNode;
 let cleanups: (() => void)[] = [];
 
-function render(userId = "user-a", initialRoots = roots, selectedPath = "") {
+function render(
+  userId = "user-a",
+  initialRoots = roots,
+  selectedPath = "",
+  browseTarget?: { path: string; nonce: number } | null,
+) {
   hooks.cursor = 0;
   hooks.effects = [];
-  tree = RootDirectoryPicker({ userId, initialRoots, selectedPath, canOpenExplorer: false, onSelect });
+  tree = RootDirectoryPicker({ userId, initialRoots, selectedPath, browseTarget, canOpenExplorer: false, onSelect });
 }
 
 function dropdown() {
@@ -258,5 +263,36 @@ describe("remembered common root directory", () => {
     expect(text(tree)).not.toContain("Loading folders...");
     expect(text(tree)).toContain("pending-child");
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("navigates the left directory browser to an explicitly browsed folder without overwriting the saved root preference", async () => {
+    stored.set(key(), roots[1].path);
+    await mount();
+    const target = "C:\\Users\\demo\\OneDrive - Microsoft\\WinDnD";
+    render("user-a", roots, target, { path: target, nonce: 1 });
+    const browseTargetCleanup = hooks.effects[2]();
+    if (browseTargetCleanup) cleanups.push(browseTargetCleanup);
+    await vi.advanceTimersByTimeAsync(0);
+    render("user-a", roots, target, { path: target, nonce: 1 });
+
+    expect(dropdown().value).toBe(target);
+    expect(stored.get(key())).toBe(roots[1].path);
+    expect(find(tree, (child) => child.props["aria-label"] === "Remove common root")).toBeNull();
+
+    fetchMock.mockResolvedValue(Response.json({
+      current: target,
+      parent: "C:\\Users\\demo\\OneDrive - Microsoft",
+      entries: [{ name: "CRecords", path: `${target}\\CRecords` }],
+    }));
+    const fetchCleanup = hooks.effects[1]();
+    if (fetchCleanup) cleanups.push(fetchCleanup);
+    await vi.advanceTimersByTimeAsync(0);
+    render("user-a", roots, target, { path: target, nonce: 1 });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/fs/browse?path=${encodeURIComponent(target)}`,
+      expect.objectContaining({ cache: "no-store" }),
+    );
+    expect(text(tree)).toContain("CRecords");
   });
 });

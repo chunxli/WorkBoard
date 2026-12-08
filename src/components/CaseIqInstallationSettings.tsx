@@ -382,6 +382,7 @@ export default function CaseIqInstallationSettings({
 
       {browsing && (
         <FolderBrowserModal
+          initialPath={rootInput}
           onClose={() => setBrowsing(false)}
           onSelect={(selectedPath) => {
             rootDirtyRef.current = true;
