@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -8,8 +8,18 @@ import { z } from "zod";
 import { resolveCopilotCliExecutable } from "@/lib/copilot-cli-executable";
 import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 import { CaseIqIntegrationError } from "@/lib/caseiq-errors";
-import { CASEIQ_WEB_LIMITATION, type CaseIqStatus } from "@/lib/caseiq-options";
-import { getCaseIqStateRoot } from "@/lib/native-runtime-paths";
+import {
+  CASEIQ_WEB_LIMITATION,
+  caseIqHostInstallationSchema,
+  type CaseIqHostInstallationStatus,
+  type CaseIqStatus,
+} from "@/lib/caseiq-options";
+import {
+  getCaseIqStateRoot,
+  isDisallowedUncPath,
+  isProtectedHostSecretPath,
+  stripWin32DevicePrefix,
+} from "@/lib/native-runtime-paths";
 import { nativeBindingCompatibilityKey, type NativeInstallationIdentity } from "@/lib/native-session-identity";
 
 const executeFile = promisify(execFile);
@@ -60,6 +70,10 @@ export async function readOptionalCaseIqText(file: string): Promise<string | nul
   }
 }
 
+export function getCaseIqRegistrationFilePath(): string {
+  return path.join(/* turbopackIgnore: true */ process.cwd(), "data", "caseiq", "installation.json");
+}
+
 export async function readCaseIqRegistration(): Promise<CaseIqRegistration> {
   const root = process.env.WORKBOARD_CASEIQ_ROOT?.trim();
   let value: unknown;
@@ -68,12 +82,12 @@ export async function readCaseIqRegistration(): Promise<CaseIqRegistration> {
   } else {
     let content: string | null;
     try {
-      content = await readOptionalCaseIqText(path.join(/* turbopackIgnore: true */ process.cwd(), "data", "caseiq", "installation.json"));
+      content = await readOptionalCaseIqText(getCaseIqRegistrationFilePath());
     } catch (error) {
       throw new CaseIqRegistrationError("CaseIQ host registration could not be read. Check host configuration and server logs.", true, error);
     }
     if (content === null) {
-      throw new CaseIqRegistrationError("Configure the trusted CaseIQ installation on this WorkBoard host. See CaseIQ integration docs.", false);
+      throw new CaseIqRegistrationError("Configure the trusted CaseIQ installation on this WorkBoard host (Settings → CaseIQ installation).", false);
     }
     try { value = JSON.parse(content.replace(/^\uFEFF/, "")); }
     catch (error) {
@@ -295,4 +309,245 @@ async function readCaseIqStatus(): Promise<CaseIqStatus> {
       sourceCommit: null, compatibilityKey: null, packs: [], warnings: [], webExecution,
     };
   }
+}
+
+export function resetCaseIqInstallationCache(): void {
+  committedPackIndex = null;
+  pendingStatus = null;
+}
+
+async function detectRegistrationSource(): Promise<"env" | "file" | "none"> {
+  if (process.env.WORKBOARD_CASEIQ_ROOT?.trim()) return "env";
+  try {
+    await lstat(/* turbopackIgnore: true */ getCaseIqRegistrationFilePath());
+    return "file";
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return "none";
+    return "file";
+  }
+}
+
+async function ensurePlainDataDirectory(directory: string): Promise<void> {
+  const existing = await lstat(/* turbopackIgnore: true */ directory).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isDirectory()) {
+      throw new CaseIqIntegrationError("Refusing redirected WorkBoard data directory.", 403);
+    }
+    return;
+  }
+  await mkdir(/* turbopackIgnore: true */ directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  const created = await lstat(/* turbopackIgnore: true */ directory);
+  if (created.isSymbolicLink() || !created.isDirectory()) {
+    throw new CaseIqIntegrationError("Refusing redirected WorkBoard data directory.", 403);
+  }
+}
+
+export async function getCaseIqHostInstallationSummary(options: {
+  allowHostPaths?: boolean;
+} = {}): Promise<CaseIqHostInstallationStatus> {
+  const allowHostPaths = options.allowHostPaths === true;
+  const source = await detectRegistrationSource();
+  const isWindows = process.platform === "win32";
+  const editableInUi = allowHostPaths && isWindows && source !== "env";
+
+  let registration: CaseIqRegistration | null = null;
+  let webExecutionSupported = false;
+  let webExecutionReason: string | null = null;
+
+  try {
+    registration = await readCaseIqRegistration();
+    if (!isWindows) {
+      throw new CaseIqIntegrationError("CaseIQ integration requires a Windows execution host.", 400);
+    }
+    const installation = await inspectCaseIqInstallation(registration);
+    try {
+      await getCaseIqPromptPowerShell();
+      webExecutionSupported = true;
+      webExecutionReason = null;
+    } catch (error) {
+      if (!(error instanceof CaseIqIntegrationError)) throw error;
+      webExecutionSupported = false;
+      webExecutionReason = error.message;
+    }
+    const prefix = path.join(getCaseIqStateRoot(), "packages");
+    const scope = await command("conductor-scope-assist") ?? await command("scope-assist");
+    const localScope = await readOptionalCaseIqText(path.join(prefix, "conductor-scope-assist.cmd")) ??
+      await readOptionalCaseIqText(path.join(prefix, "scope-assist.cmd"));
+    const warnings = [
+      ...(!webExecutionSupported && webExecutionReason ? [webExecutionReason] : []),
+      ...(scope || localScope !== null
+        ? []
+        : ["Scope Assist was not detected globally. The original launcher may need package authentication setup on first Run."]),
+    ];
+    return caseIqHostInstallationSchema.parse({
+      availableOnHost: allowHostPaths && isWindows,
+      source,
+      configured: true,
+      launchable: true,
+      editableInUi,
+      root: allowHostPaths ? installation.root : null,
+      reason: null,
+      sourceCommit: installation.sourceCommit,
+      sourceBranch: installation.sourceBranch ?? null,
+      sourceDirty: Boolean(installation.sourceDirty),
+      nativeVersion: installation.nativeVersion,
+      packCount: installation.packs.length,
+      webExecutionSupported,
+      webExecutionReason,
+      warnings,
+    });
+  } catch (error) {
+    if (error instanceof CaseIqRegistrationError && error.cause !== undefined) {
+      console.error("[CaseIQ] Host registration could not be read.", error.cause);
+    } else if (!(error instanceof CaseIqIntegrationError)) {
+      console.error("[CaseIQ] Installation summary probe failed.", error);
+    }
+    const configured = registration !== null || (error instanceof CaseIqRegistrationError && error.configured);
+    const reason = !isWindows
+      ? "CaseIQ integration requires a Windows execution host."
+      : error instanceof CaseIqIntegrationError
+        ? error.message
+        : "CaseIQ installation could not be verified. Check the selected directory and prerequisites.";
+    return caseIqHostInstallationSchema.parse({
+      availableOnHost: allowHostPaths && isWindows,
+      source,
+      configured,
+      launchable: false,
+      editableInUi,
+      root: allowHostPaths ? registration?.root ?? null : null,
+      reason,
+      sourceCommit: null,
+      sourceBranch: null,
+      sourceDirty: false,
+      nativeVersion: null,
+      packCount: 0,
+      webExecutionSupported: false,
+      webExecutionReason: null,
+      warnings: [],
+    });
+  }
+}
+
+export async function saveCaseIqHostRegistration(rawRoot: string): Promise<CaseIqHostInstallationStatus> {
+  if (process.platform !== "win32") {
+    throw new CaseIqIntegrationError("CaseIQ integration requires a Windows execution host.", 400);
+  }
+  if (process.env.WORKBOARD_CASEIQ_ROOT?.trim()) {
+    throw new CaseIqIntegrationError(
+      "CaseIQ root is currently controlled by the WORKBOARD_CASEIQ_ROOT environment variable. Clear or update WORKBOARD_CASEIQ_ROOT in .env to manage it from Settings.",
+      409,
+    );
+  }
+  const trimmed = rawRoot.trim();
+  if (!trimmed || trimmed.length > 1000 || /[\u0000\r\n]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+    throw new CaseIqIntegrationError("Enter an absolute local path to your CaseIQ Git repository root.", 400);
+  }
+  if (isDisallowedUncPath(trimmed)) {
+    throw new CaseIqIntegrationError("UNC network paths cannot be used for the local CaseIQ installation.", 400);
+  }
+  const normalized = stripWin32DevicePrefix(trimmed);
+  if (isDisallowedUncPath(normalized) || isProtectedHostSecretPath(normalized)) {
+    throw new CaseIqIntegrationError("The selected path cannot be used as a CaseIQ installation root.", 400);
+  }
+
+  let dirStat;
+  try {
+    dirStat = await lstat(/* turbopackIgnore: true */ normalized);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      throw new CaseIqIntegrationError("The specified CaseIQ directory does not exist on this host.", 400);
+    }
+    throw new CaseIqIntegrationError("The specified CaseIQ directory could not be accessed.", 400);
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new CaseIqIntegrationError("CaseIQ installation root must be a regular directory, not a symbolic link or file.", 400);
+  }
+
+  const canonicalRoot = await realpath(/* turbopackIgnore: true */ normalized);
+  if (isDisallowedUncPath(canonicalRoot) || isProtectedHostSecretPath(canonicalRoot)) {
+    throw new CaseIqIntegrationError("The resolved CaseIQ path is not permitted.", 400);
+  }
+
+  let launcherStat;
+  try {
+    launcherStat = await lstat(/* turbopackIgnore: true */ path.join(canonicalRoot, "caseiq.ps1"));
+  } catch {
+    throw new CaseIqIntegrationError(
+      "Selected folder does not contain caseiq.ps1. Choose the root directory of your local CaseIQ Git repository.",
+      400,
+    );
+  }
+  if (launcherStat.isSymbolicLink() || !launcherStat.isFile()) {
+    throw new CaseIqIntegrationError("caseiq.ps1 must be a regular file inside the CaseIQ repository root.", 400);
+  }
+
+  // Verify the entire CaseIQ checkout, packs, gh CLI, and Copilot CLI before persisting.
+  try {
+    await inspectCaseIqInstallation({ root: canonicalRoot });
+  } catch (error) {
+    if (error instanceof CaseIqIntegrationError) {
+      throw new CaseIqIntegrationError(error.message, 400);
+    }
+    throw new CaseIqIntegrationError(
+      "The selected directory could not be verified as a valid CaseIQ Git installation (check Git metadata, caseiq.ps1, and support-packs/platform/pack.yaml).",
+      400,
+    );
+  }
+
+  const regFile = getCaseIqRegistrationFilePath();
+  const dataRoot = path.join(/* turbopackIgnore: true */ process.cwd(), "data");
+  const caseIqDataDir = path.dirname(regFile);
+  await ensurePlainDataDirectory(dataRoot);
+  await ensurePlainDataDirectory(caseIqDataDir);
+
+  const existingFile = await lstat(/* turbopackIgnore: true */ regFile).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existingFile && (existingFile.isSymbolicLink() || !existingFile.isFile())) {
+    throw new CaseIqIntegrationError("Refusing redirected CaseIQ registration file.", 403);
+  }
+
+  const tempFile = `${regFile}.${randomUUID()}.tmp`;
+  await writeFile(/* turbopackIgnore: true */ tempFile, `${JSON.stringify({ root: canonicalRoot }, null, 2)}\n`, {
+    encoding: "utf8",
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    await rename(/* turbopackIgnore: true */ tempFile, /* turbopackIgnore: true */ regFile);
+  } catch (error) {
+    await rm(/* turbopackIgnore: true */ tempFile, { force: true }).catch(() => {});
+    throw error;
+  }
+
+  resetCaseIqInstallationCache();
+  return getCaseIqHostInstallationSummary({ allowHostPaths: true });
+}
+
+export async function clearCaseIqHostRegistration(): Promise<CaseIqHostInstallationStatus> {
+  if (process.env.WORKBOARD_CASEIQ_ROOT?.trim()) {
+    throw new CaseIqIntegrationError(
+      "CaseIQ root is currently controlled by the WORKBOARD_CASEIQ_ROOT environment variable. Clear it in .env instead.",
+      409,
+    );
+  }
+  const regFile = getCaseIqRegistrationFilePath();
+  const existing = await lstat(/* turbopackIgnore: true */ regFile).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new CaseIqIntegrationError("Refusing redirected CaseIQ registration file.", 403);
+    }
+    await rm(/* turbopackIgnore: true */ regFile);
+  }
+  resetCaseIqInstallationCache();
+  return getCaseIqHostInstallationSummary({ allowHostPaths: true });
 }

@@ -43,6 +43,7 @@ import {
   X,
 } from "lucide-react";
 import FolderBrowserModal from "@/components/FolderBrowserModal";
+import { isCaseIqConfigurationErrorMessage } from "@/lib/caseiq-options";
 import ConfirmFolderCopyModal from "@/components/ConfirmFolderCopyModal";
 import PromptTemplatePicker from "@/components/PromptTemplatePicker";
 import { AttachmentDraft, useMessageAttachments } from "@/components/WorkMessageAttachments";
@@ -957,6 +958,9 @@ export default function WorkBoard({
           canMultiSession={canOpenExplorer}
           disabled={draftDisabled || copyingFolder}
           onChange={setLaunchSessions}
+          onCaseIqConfigured={() => {
+            if (isCaseIqConfigurationErrorMessage(error)) setError(null);
+          }}
         />
         </fieldset>
 
@@ -964,7 +968,28 @@ export default function WorkBoard({
           Work created. If uploading or saving fails, retry a create action to continue this same draft without creating another Work.{" "}
           <Link href={`/work/${createdWorkId}`} className="text-emerald-400 underline">Open created Work</Link>
         </p>}
-        {error && <p role="alert" className="border-t border-red-900/50 bg-red-950/20 px-5 py-3 text-sm text-red-300">{error}</p>}
+        {error && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-t border-red-900/50 bg-red-950/20 px-5 py-3 text-sm text-red-300">
+            <span>{error}</span>
+            {isCaseIqConfigurationErrorMessage(error) && (
+              <span className="flex flex-wrap items-center gap-2 text-xs">
+                <Link
+                  href="/settings#caseiq-installation"
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-700/70 bg-emerald-950/60 px-2.5 py-1 font-semibold text-emerald-300 hover:bg-emerald-900/60"
+                >
+                  Configure CaseIQ in Settings
+                  <ArrowUpRight size={13} aria-hidden="true" />
+                </Link>
+                <Link
+                  href="/docs/caseiq#安装注册与部署"
+                  className="font-semibold text-red-200 underline hover:text-white"
+                >
+                  Setup guide
+                </Link>
+              </span>
+            )}
+          </div>
+        )}
         <div className="flex flex-wrap justify-end gap-2 border-t border-neutral-800 bg-neutral-950/30 px-4 py-4 sm:px-5">
           {isMultiSessionLaunch ? (
             <button

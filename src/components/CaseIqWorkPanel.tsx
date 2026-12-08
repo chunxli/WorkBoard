@@ -205,6 +205,14 @@ export default function CaseIqWorkPanel({
           : statusError ? "The latest environment check failed. Retry the check before opening or resuming Terminal."
           : status?.launchable ? "Native launcher is available. This is not a guarantee of package access or model readiness."
             : status?.reason ?? "CaseIQ installation has not been checked."}
+        {!loading && status && !status.configured && (
+          <>
+            {" "}
+            <Link href="/settings#caseiq-installation" className="font-semibold text-emerald-400 underline hover:text-emerald-300">
+              Configure CaseIQ in Settings →
+            </Link>
+          </>
+        )}
       </p>
       {status?.webExecution && <p className="rounded-md border border-amber-900/60 p-3 text-xs text-amber-200">{status.webExecution.reason}</p>}
       {status?.warnings.length ? <ul className="list-disc space-y-1 pl-4 text-xs text-neutral-500">

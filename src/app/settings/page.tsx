@@ -11,6 +11,7 @@ import ExecutionDefaultsSettings from "@/components/ExecutionDefaultsSettings";
 import { getUserExecutionDefaults } from "@/lib/user-execution-defaults";
 import SystemNotificationSettings from "@/components/SystemNotificationSettings";
 import { getSystemNotificationSettings } from "@/lib/notification-settings";
+import CaseIqInstallationSettings from "@/components/CaseIqInstallationSettings";
 import CaseIqMcpDefaultsSettings from "@/components/CaseIqMcpDefaultsSettings";
 import AppUpdateSettings from "@/components/AppUpdateSettings";
 
@@ -76,6 +77,10 @@ export default async function SettingsPage() {
 
       <SettingsSection id="notifications" title="Notifications">
         <SystemNotificationSettings initialEnabled={notificationSettings.enabled} />
+      </SettingsSection>
+
+      <SettingsSection id="caseiq-installation" title="CaseIQ installation">
+        <CaseIqInstallationSettings />
       </SettingsSection>
 
       <SettingsSection id="mcp-defaults" title="CaseIQ MCP defaults">

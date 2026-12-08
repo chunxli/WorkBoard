@@ -1,9 +1,15 @@
 "use client";
 
-import { useState } from "react";
-import { ChevronDown, Copy, Layers, Plus, SlidersHorizontal, TerminalSquare, X } from "lucide-react";
+import Link from "next/link";
+import { useEffect, useState } from "react";
+import { AlertTriangle, ChevronDown, Copy, Layers, Plus, Settings, SlidersHorizontal, TerminalSquare, X } from "lucide-react";
+import CaseIqInstallationSettings from "@/components/CaseIqInstallationSettings";
 import { CopilotModelOptions, useCopilotModelCatalog } from "@/components/CopilotModelOptions";
 import WorkExecutionFields, { type WorkExecutionSettingsValue } from "@/components/WorkExecutionFields";
+import {
+  caseIqHostInstallationSchema,
+  type CaseIqHostInstallationStatus,
+} from "@/lib/caseiq-options";
 import {
   adaptContextTierForModel,
   adaptReasoningEffortForModel,
@@ -81,18 +87,53 @@ export default function WorkLaunchSessionsEditor({
   canMultiSession,
   disabled,
   onChange,
+  onCaseIqConfigured,
 }: {
   sessions: LaunchSessionDraft[];
   defaultSettings: WorkExecutionSettingsValue;
   canMultiSession: boolean;
   disabled: boolean;
   onChange: (next: LaunchSessionDraft[]) => void;
+  onCaseIqConfigured?: () => void;
 }) {
   const modelCatalog = useCopilotModelCatalog();
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [sessionNotices, setSessionNotices] = useState<Record<string, string>>({});
+  const [caseIqInstall, setCaseIqInstall] = useState<CaseIqHostInstallationStatus | null>(null);
+  const [showInlineCaseIqSetup, setShowInlineCaseIqSetup] = useState(false);
+  const hasCaseIqSession = sessions.some((item) => item.settings.defaultEngine === "CASEIQ");
   const isMulti = sessions.length >= 2;
   const atLimit = sessions.length >= MAX_WORK_SESSIONS;
+
+  useEffect(() => {
+    if (!hasCaseIqSession) return;
+    let cancelled = false;
+    const loadCaseIqInstallation = async () => {
+      try {
+        const res = await fetch("/api/caseiq/installation", { cache: "no-store" });
+        if (!res.ok || cancelled) return;
+        const body: unknown = await res.json().catch(() => null);
+        const parsed = caseIqHostInstallationSchema.safeParse(body);
+        if (!cancelled && parsed.success) {
+          setCaseIqInstall(parsed.data);
+          if (parsed.data.launchable && parsed.data.webExecutionSupported) {
+            setShowInlineCaseIqSetup(false);
+          }
+        }
+      } catch {
+        // Ignore transient probe failures; server-side validation still enforces readiness on submit.
+      }
+    };
+    void loadCaseIqInstallation();
+    const onFocus = () => {
+      void loadCaseIqInstallation();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [hasCaseIqSession]);
 
   function adaptSettingsForSelectedModel(
     current: WorkExecutionSettingsValue,
@@ -452,6 +493,75 @@ export default function WorkLaunchSessionsEditor({
             </div>
           );
         })}
+
+        {hasCaseIqSession && caseIqInstall && (!caseIqInstall.configured || !caseIqInstall.launchable || !caseIqInstall.webExecutionSupported) && (
+          <div
+            role="status"
+            aria-label="CaseIQ setup guidance"
+            className="space-y-3 rounded-md border border-amber-700/60 bg-amber-950/30 p-3 text-xs text-amber-200"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex min-w-0 items-start gap-2">
+                <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-400" aria-hidden="true" />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-semibold text-amber-200">
+                    {!caseIqInstall.configured
+                      ? "CaseIQ is not configured on this computer yet."
+                      : !caseIqInstall.launchable
+                        ? "CaseIQ installation needs attention before running."
+                        : "PowerShell 7 (pwsh.exe) is required for CaseIQ web runs."}
+                  </p>
+                  <p className="leading-5 text-amber-300">
+                    {!caseIqInstall.configured
+                      ? "Point Work Board to your local CaseIQ Git repository folder (containing caseiq.ps1). It takes effect immediately without restarting."
+                      : caseIqInstall.reason ?? caseIqInstall.webExecutionReason}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {caseIqInstall.editableInUi && (
+                  <button
+                    type="button"
+                    onClick={() => setShowInlineCaseIqSetup((current) => !current)}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-[var(--on-accent)] hover:bg-emerald-400"
+                  >
+                    <Settings size={13} aria-hidden="true" />
+                    {showInlineCaseIqSetup ? "Hide quick setup" : "Configure CaseIQ now"}
+                  </button>
+                )}
+                <Link
+                  href="/settings#caseiq-installation"
+                  className="ui-secondary-button min-h-8 px-2.5 py-1 text-xs font-semibold"
+                >
+                  Open in Settings
+                </Link>
+                <Link
+                  href="/docs/caseiq#安装注册与部署"
+                  className="text-xs font-semibold text-amber-300 underline hover:text-amber-200"
+                >
+                  Setup guide
+                </Link>
+              </div>
+            </div>
+
+            {showInlineCaseIqSetup && caseIqInstall.editableInUi && (
+              <div className="border-t border-amber-800/50 pt-3">
+                <CaseIqInstallationSettings
+                  variant="inline"
+                  initialStatus={caseIqInstall}
+                  onSaved={(nextStatus) => {
+                    setCaseIqInstall(nextStatus);
+                    if (nextStatus.launchable && nextStatus.webExecutionSupported) {
+                      setShowInlineCaseIqSetup(false);
+                      onCaseIqConfigured?.();
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

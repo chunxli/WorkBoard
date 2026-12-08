@@ -185,7 +185,19 @@ export default function CaseIqMcpDefaultsSettings() {
       </section>
     )}
     {blockedReason && <p role="status" className="text-xs text-amber-300">{blockedReason}</p>}
-    {warnings.map((warning) => <p role="alert" key={warning} className="text-xs text-amber-300">{warning}</p>)}
+    {warnings.map((warning) => (
+      <p role="alert" key={warning} className="text-xs text-amber-300">
+        {warning}
+        {/Configure the trusted CaseIQ|CaseIQ installation/i.test(warning) && (
+          <>
+            {" "}
+            <a href="#caseiq-installation" className="font-semibold text-emerald-400 underline">
+              Configure above ↑
+            </a>
+          </>
+        )}
+      </p>
+    ))}
     {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
     {notice && <p role="status" className="text-xs text-emerald-400">{notice}</p>}
     <div className="flex flex-wrap items-center justify-end gap-2">

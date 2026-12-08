@@ -2,7 +2,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getCaseIqInstallation, getCaseIqStatus, readCaseIqRegistration } from "./caseiq-installation";
+import {
+  clearCaseIqHostRegistration,
+  getCaseIqHostInstallationSummary,
+  getCaseIqInstallation,
+  getCaseIqStatus,
+  readCaseIqRegistration,
+  saveCaseIqHostRegistration,
+} from "./caseiq-installation";
 import { CaseIqIntegrationError } from "./caseiq-errors";
 
 let root: string;
@@ -125,5 +132,39 @@ describe("CaseIQ host registration isolation", () => {
       reason: expect.stringContaining(process.platform === "win32" ? "registration" : "Windows"),
     });
     expect(log).toHaveBeenCalled();
+  });
+
+  it("reports editable UI summary when unconfigured, rejects invalid roots, and blocks UI writes when WORKBOARD_CASEIQ_ROOT is set", async () => {
+    const summary = await getCaseIqHostInstallationSummary({ allowHostPaths: true });
+    expect(summary.source).toBe("none");
+    expect(summary.configured).toBe(false);
+    expect(summary.launchable).toBe(false);
+    expect(summary.editableInUi).toBe(process.platform === "win32");
+
+    const remoteSummary = await getCaseIqHostInstallationSummary({ allowHostPaths: false });
+    expect(remoteSummary.editableInUi).toBe(false);
+    expect(remoteSummary.root).toBeNull();
+
+    if (process.platform === "win32") {
+      await expect(saveCaseIqHostRegistration("relative\\path")).rejects.toThrow(/absolute local path/i);
+      await expect(saveCaseIqHostRegistration("\\\\evil\\share\\CaseIQ")).rejects.toThrow(/UNC/i);
+      const emptyDir = path.join(root, "not-caseiq");
+      await mkdir(emptyDir, { recursive: true });
+      await expect(saveCaseIqHostRegistration(emptyDir)).rejects.toThrow(/caseiq\.ps1/i);
+
+      // Clears existing file registration safely
+      await saveRegistration(JSON.stringify({ root: emptyDir }));
+      const cleared = await clearCaseIqHostRegistration();
+      expect(cleared.source).toBe("none");
+      expect(cleared.configured).toBe(false);
+
+      // Blocks UI mutations when WORKBOARD_CASEIQ_ROOT env var is active
+      vi.stubEnv("WORKBOARD_CASEIQ_ROOT", emptyDir);
+      const envSummary = await getCaseIqHostInstallationSummary({ allowHostPaths: true });
+      expect(envSummary.source).toBe("env");
+      expect(envSummary.editableInUi).toBe(false);
+      await expect(saveCaseIqHostRegistration(emptyDir)).rejects.toMatchObject({ status: 409 });
+      await expect(clearCaseIqHostRegistration()).rejects.toMatchObject({ status: 409 });
+    }
   });
 });

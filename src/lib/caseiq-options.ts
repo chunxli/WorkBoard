@@ -244,5 +244,33 @@ export const caseIqMcpSessionIndexSchema = z.object({
 }).strict();
 export type CaseIqMcpSessionEntry = z.infer<typeof caseIqMcpSessionIndexSchema>["sessions"][number];
 
+export const caseIqHostInstallationSchema = z.object({
+  availableOnHost: z.boolean(),
+  source: z.enum(["env", "file", "none"]),
+  configured: z.boolean(),
+  launchable: z.boolean(),
+  editableInUi: z.boolean(),
+  root: z.string().nullable(),
+  reason: z.string().nullable(),
+  sourceCommit: z.string().nullable(),
+  sourceBranch: z.string().nullable(),
+  sourceDirty: z.boolean(),
+  nativeVersion: z.string().nullable(),
+  packCount: z.number().int().nonnegative(),
+  webExecutionSupported: z.boolean(),
+  webExecutionReason: z.string().nullable(),
+  warnings: z.array(z.string()),
+}).strict();
+export type CaseIqHostInstallationStatus = z.infer<typeof caseIqHostInstallationSchema>;
+
+export const caseIqHostInstallationUpdateSchema = z.object({
+  root: z.string().trim().min(1, "Enter the absolute path to your local CaseIQ folder.").max(1000),
+}).strict();
+
+export function isCaseIqConfigurationErrorMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return /Configure the trusted CaseIQ installation|CaseIQ host registration|PowerShell 7 \(pwsh\.exe\) is required for CaseIQ|GitHub CLI is required by the original CaseIQ launcher|CaseIQ installation could not be verified/i.test(message);
+}
+
 export const CASEIQ_WEB_LIMITATION =
   "Select CaseIQ in Runtime and use Create & Run or Execute. Output, Follow Up, Queue, cancellation and timeout stay in WorkBoard through the original CaseIQ launcher. Sign-in and tool approval are separate: approve requested MCP tools individually/in batches, or explicitly enable automatic approval for one MCP in this Work/session. Other CaseIQ permissions remain in force; interactive authentication is not answered automatically.";

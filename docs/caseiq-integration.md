@@ -578,9 +578,11 @@ CaseIQ 的 debug `joined` 记录可用于兼容性研究，但不是稳定的生
 
 ## 安装注册与部署
 
-受信任安装路径由宿主配置，不从浏览器、Prompt 或模型输出接受任意 executable。
+受信任安装路径由宿主配置，不从远程浏览器、Prompt 或模型输出接受任意 executable。
 
-方式一：在 WorkBoard 的本地环境设置：
+方式一（推荐，网页端免重启配置）：在本机打开 **Settings → CaseIQ installation**（`/settings#caseiq-installation`），或在 **New work** 选择 CaseIQ 时直接点击内联 **Configure CaseIQ now**，浏览选择本机 CaseIQ Git 仓库根目录后点击 **Verify & Save**。WorkBoard 仅在本机 Windows 宿主允许此操作，会在保存前完整校验 `caseiq.ps1`、Git 元数据、支持包、`gh.exe` 与 Copilot CLI，原子写入不提交到 Git 的 `data\caseiq\installation.json` 并立即生效，无需重启服务。
+
+方式二（环境变量覆盖）：在 WorkBoard 的本地 `.env` 或环境中设置：
 
 ```powershell
 $env:WORKBOARD_CASEIQ_ROOT = 'C:\path\to\CaseIQ'

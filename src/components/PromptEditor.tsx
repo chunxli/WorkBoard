@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, ChevronDown, LoaderCircle, MessageSquareText, Play } from "lucide-react";
 import PromptTemplatePicker from "@/components/PromptTemplatePicker";
+import { isCaseIqConfigurationErrorMessage } from "@/lib/caseiq-options";
 
 interface ConflictState {
   content: string;
@@ -216,7 +218,19 @@ export default function PromptEditor({
         spellCheck={false}
         className="min-h-96 w-full resize-y rounded-md border border-neutral-700 bg-neutral-950/90 p-4 font-mono text-sm leading-6 text-neutral-200 shadow-inner shadow-black/25 focus:border-emerald-700"
       />
-      {message && <p role="alert" className="text-sm text-red-400">{message}</p>}
+      {message && (
+        <p role="alert" className="flex flex-wrap items-center gap-2 text-sm text-red-400">
+          <span>{message}</span>
+          {isCaseIqConfigurationErrorMessage(message) && (
+            <Link
+              href="/settings#caseiq-installation"
+              className="rounded border border-emerald-700/70 bg-emerald-950/60 px-2 py-0.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-900/60"
+            >
+              Configure CaseIQ in Settings →
+            </Link>
+          )}
+        </p>
+      )}
       {conflict && (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-800 bg-amber-950/30 p-3 text-sm">
           <span>PROMPT was changed outside Work Board.</span>
