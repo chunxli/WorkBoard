@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SessionConversation, {
+  autoResizeComposerTextarea,
   conversationControlCapabilities,
   ConversationMessage,
   ConversationTimelineEntries,
@@ -562,6 +563,69 @@ describe("conversation composer keyboard shortcuts", () => {
     expect(markup).toContain("Send Follow Up");
     expect(markup).toContain("Enter to send · Shift+Enter for a new line");
     expect(markup).not.toContain("Add to Queue");
+  });
+
+  it("auto-grows the Follow Up textarea up to maxHeight, enables scroll past the cap, and shrinks back when cleared", () => {
+    const style = { height: "", overflowY: "" } as CSSStyleDeclaration;
+    const computed = () => ({
+      borderTopWidth: "1px",
+      borderBottomWidth: "1px",
+      minHeight: "56px",
+      maxHeight: "240px",
+    });
+    const el = {
+      style,
+      scrollHeight: 116,
+      scrollTop: 0,
+      clientHeight: 56,
+      clientWidth: 600,
+      value: "line 1\n\nline 3\nline 4\nline 5",
+      selectionStart: 27,
+      selectionEnd: 27,
+    };
+
+    // Grows smoothly with content and hides vertical scrollbar below cap.
+    autoResizeComposerTextarea(el, { getComputedStyle: computed, scrollToEndIfCaretAtEnd: true, isFocused: true });
+    expect(el.style.height).toBe("118px");
+    expect(el.style.overflowY).toBe("hidden");
+
+    // Caps at maxHeight and enables vertical scrolling once content overflows, scrolling caret into view at the bottom.
+    el.clientHeight = 116;
+    el.scrollHeight = 360;
+    el.value = "a\n".repeat(20);
+    el.selectionStart = el.value.length;
+    el.selectionEnd = el.value.length;
+    autoResizeComposerTextarea(el, { getComputedStyle: computed, scrollToEndIfCaretAtEnd: true, isFocused: true });
+    expect(el.style.height).toBe("240px");
+    expect(el.style.overflowY).toBe("auto");
+    expect(el.scrollTop).toBe(360);
+
+    // Preserves scroll position when editing in the middle of an overflowing draft.
+    el.clientHeight = 238;
+    el.scrollTop = 48;
+    el.selectionStart = 10;
+    el.selectionEnd = 10;
+    autoResizeComposerTextarea(el, { getComputedStyle: computed, scrollToEndIfCaretAtEnd: true, isFocused: true });
+    expect(el.style.height).toBe("240px");
+    expect(el.style.overflowY).toBe("auto");
+    expect(el.scrollTop).toBe(48);
+
+    // Shrinks back to minHeight and hides scrollbar when cleared.
+    el.scrollHeight = 40;
+    el.value = "";
+    el.selectionStart = 0;
+    el.selectionEnd = 0;
+    autoResizeComposerTextarea(el, { getComputedStyle: computed, scrollToEndIfCaretAtEnd: true, isFocused: true });
+    expect(el.style.height).toBe("56px");
+    expect(el.style.overflowY).toBe("hidden");
+    expect(el.scrollTop).toBe(0);
+
+    // Ignores hidden elements (clientWidth === 0) without clobbering height.
+    el.style.height = "140px";
+    el.clientWidth = 0;
+    el.scrollHeight = 0;
+    autoResizeComposerTextarea(el, { getComputedStyle: computed });
+    expect(el.style.height).toBe("140px");
   });
 });
 

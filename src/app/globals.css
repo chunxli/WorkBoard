@@ -1807,7 +1807,7 @@ body:has(main > .page-enter > .work-detail-page) > nav > .app-nav-content {
 }
 
 .work-detail-layout .work-conversation-composer textarea {
-  max-height: min(25dvh, 12rem);
+  max-height: min(32dvh, 15rem);
   background: var(--neutral-900);
 }
 

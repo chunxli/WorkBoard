@@ -192,6 +192,69 @@ export function conversationControlCapabilities(
   };
 }
 
+export const COMPOSER_MIN_HEIGHT_PX = 56;
+export const COMPOSER_MAX_HEIGHT_FALLBACK_PX = 240;
+
+export function autoResizeComposerTextarea(
+  element: Pick<
+    HTMLTextAreaElement,
+    "style" | "scrollHeight" | "scrollTop" | "clientHeight" | "clientWidth" | "value" | "selectionStart" | "selectionEnd"
+  > | null,
+  options: {
+    getComputedStyle?: (
+      el: HTMLElement,
+    ) => Pick<CSSStyleDeclaration, "borderTopWidth" | "borderBottomWidth" | "minHeight" | "maxHeight">;
+    scrollToEndIfCaretAtEnd?: boolean;
+    isFocused?: boolean;
+  } = {},
+): void {
+  if (!element || element.clientWidth === 0) return;
+
+  const previousScrollTop = element.scrollTop;
+  const previousOverflow = element.style.overflowY === "auto";
+  const wasNearBottom = previousScrollTop + element.clientHeight >= element.scrollHeight - 24;
+
+  const resolveStyle =
+    options.getComputedStyle ??
+    (typeof window !== "undefined" ? (el: HTMLElement) => window.getComputedStyle(el) : null);
+  const computed = resolveStyle ? resolveStyle(element as unknown as HTMLElement) : null;
+  const borderY =
+    (Number.parseFloat(computed?.borderTopWidth ?? "0") || 0) +
+    (Number.parseFloat(computed?.borderBottomWidth ?? "0") || 0);
+  const minHeight = Number.parseFloat(computed?.minHeight ?? "") || COMPOSER_MIN_HEIGHT_PX;
+  const cssMaxHeight = Number.parseFloat(computed?.maxHeight ?? "");
+  const maxHeight =
+    Number.isFinite(cssMaxHeight) && cssMaxHeight > minHeight
+      ? cssMaxHeight
+      : COMPOSER_MAX_HEIGHT_FALLBACK_PX;
+
+  element.style.height = "auto";
+  const contentHeight = element.scrollHeight + borderY;
+  const nextHeight = Math.min(Math.max(contentHeight, minHeight), maxHeight);
+  const overflows = contentHeight > maxHeight + 1;
+
+  element.style.height = `${nextHeight}px`;
+  element.style.overflowY = overflows ? "auto" : "hidden";
+
+  if (!overflows) {
+    element.scrollTop = 0;
+    return;
+  }
+
+  const isFocused =
+    options.isFocused ??
+    (typeof document !== "undefined" && document.activeElement === (element as unknown as Element));
+  const caretAtEnd =
+    element.selectionStart === element.value.length &&
+    element.selectionEnd === element.value.length;
+
+  if (options.scrollToEndIfCaretAtEnd && isFocused && caretAtEnd && (!previousOverflow || wasNearBottom)) {
+    element.scrollTop = element.scrollHeight;
+  } else {
+    element.scrollTop = previousScrollTop;
+  }
+}
+
 export function handleConversationComposerKeyDown(
   event: {
     key: string;
@@ -627,6 +690,24 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
     draftSelection.current = selection;
     pendingDraftSelection.current = null;
   }, [draft, focusRequest, selectedPanel, view]);
+
+  useLayoutEffect(() => {
+    autoResizeComposerTextarea(textarea.current, { scrollToEndIfCaretAtEnd: true });
+  }, [draft, selectedPanel, view, pairedView, viewportHeight]);
+
+  useEffect(() => {
+    const element = textarea.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    let lastWidth = element.clientWidth;
+    const observer = new ResizeObserver(() => {
+      const width = element.clientWidth;
+      if (width === 0 || width === lastWidth) return;
+      lastWidth = width;
+      autoResizeComposerTextarea(element, { scrollToEndIfCaretAtEnd: false });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [lane]);
 
   useEffect(() => {
     if (!hasWorkspace) return;
@@ -1707,7 +1788,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, init
                 }
               }}
               onKeyDown={(event) => handleConversationComposerKeyDown(event, () => submitButton.current?.click())}
-              className="ui-input min-h-14 w-full resize-y px-3 py-2 text-sm leading-5" />
+              className="ui-input min-h-14 max-h-[min(32dvh,15rem)] w-full resize-none overflow-y-hidden px-3 py-2 text-sm leading-5" />
             {paired ? <>
               <div className="work-paired-compose-actions">
                 {draftAttachments}
