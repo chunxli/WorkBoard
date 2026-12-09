@@ -2,11 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter, once } from "node:events";
 import { spawn } from "node:child_process";
 import {
-  existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
 import { inspectManagedProcess, runBackground } from "./codeboard-background.mjs";
+import { resolveNextDistDir } from "./next-output.mjs";
 import { resolveAutostartEnabled, withLifecycleLock, writePrivateFile } from "./autostart.mjs";
 
 const directories = [];
@@ -77,12 +78,20 @@ function fixture(settings = {}) {
       calls.push(["spawn"]);
       return child;
     },
-    command(binary, args) {
+    command(binary, args, commandOptions) {
       calls.push(["command", binary, args]);
       if (binary.endsWith("taskkill.exe")) {
         const child = children.find((value) => value.pid === Number(args[1]));
         if (child) exit(child);
         else processes.delete(Number(args[1]));
+      }
+      if (args[1] === "build") {
+        const distName = resolveNextDistDir(commandOptions?.env?.WORKBOARD_NEXT_DIST_DIR ?? "");
+        writePrivateFile(path.join(root, distName, "BUILD_ID"), "rebuilt-test-build");
+        writePrivateFile(
+          path.join(root, distName, "server", "instrumentation.js.nft.json"),
+          JSON.stringify({ version: 1, files: [] }),
+        );
       }
       return { status: 0 };
     },
@@ -730,5 +739,219 @@ process.once("SIGTERM", () => server.close(() => process.exit(0)));
         }
       }
     }, 30_000,
+  );
+
+  it("backs up the previous prepared Release during build and cleans up .next-backup after healthy startup", async () => {
+    const f = fixture({ skipBuild: false });
+    let sawBackupDuringBuild = false;
+    let sawMissingDistDuringBuild = false;
+    const defaultCommand = f.options.command;
+    f.options.command = (binary, args, commandOptions) => {
+      if (args[1] === "build") {
+        sawBackupDuringBuild = existsSync(path.join(f.root, ".next-backup", "BUILD_ID"));
+        sawMissingDistDuringBuild = !existsSync(path.join(f.root, ".next", "BUILD_ID"));
+      }
+      return defaultCommand(binary, args, commandOptions);
+    };
+
+    await runBackground("start", f.options);
+    expect(sawBackupDuringBuild).toBe(true);
+    expect(sawMissingDistDuringBuild).toBe(true);
+    expect(readFileSync(path.join(f.root, ".next", "BUILD_ID"), "utf8")).toBe("rebuilt-test-build");
+    expect(existsSync(path.join(f.root, ".next-backup"))).toBe(false);
+  });
+
+  it.each([
+    ["build-error", "failed (1)"],
+    ["missing-build-id", "did not produce"],
+    ["readiness-timeout", "did not become HTTP-ready"],
+  ])(
+    "restores the previous prepared Release when %s happens during full build startup",
+    async (failureMode, expectedError) => {
+      const f = fixture({
+        skipBuild: false,
+        startupTimeoutMs: failureMode === "readiness-timeout" ? 0 : 100,
+      });
+      const defaultCommand = f.options.command;
+      if (failureMode === "build-error") {
+        f.options.command = (_binary, args) => {
+          if (args[1] === "build") {
+            writePrivateFile(path.join(f.root, ".next", "partial.tmp"), "interrupted");
+            return { status: 1 };
+          }
+          return { status: 0 };
+        };
+      } else if (failureMode === "missing-build-id") {
+        f.options.command = (_binary, args) => {
+          if (args[1] === "build") {
+            writePrivateFile(path.join(f.root, ".next", "partial.tmp"), "missing-id");
+          }
+          return { status: 0 };
+        };
+      } else {
+        f.options.command = defaultCommand;
+        f.options.httpReady = async () => false;
+      }
+
+      const failure = await runBackground("start", f.options).catch((error) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure.message).toContain(expectedError);
+      expect(failure.message).not.toContain("could not be stopped");
+      expect(readFileSync(path.join(f.root, ".next", "BUILD_ID"), "utf8")).toBe("prepared-test-build");
+      expect(existsSync(path.join(f.root, ".next", "partial.tmp"))).toBe(false);
+      expect(existsSync(path.join(f.root, ".next-backup"))).toBe(false);
+      expect(existsSync(f.pidFile)).toBe(false);
+    },
+  );
+
+  it("recovers automatically on login from .next-backup after an OS reboot interrupts next build", async () => {
+    const f = fixture({ skipBuild: false });
+    f.manager.enabled = true;
+    // Simulate a reboot mid-build: .next has partial output without BUILD_ID while .next-backup holds the last good Release.
+    rmSync(path.join(f.root, ".next"), { recursive: true, force: true });
+    writePrivateFile(path.join(f.root, ".next", "partial-chunk.js"), "half-written");
+    writePrivateFile(path.join(f.root, ".next-backup", "BUILD_ID"), "previous-good-build");
+    writePrivateFile(
+      path.join(f.root, ".next-backup", "server", "instrumentation.js.nft.json"),
+      JSON.stringify({ version: 1, files: [] }),
+    );
+
+    await runBackground("login", f.options);
+    expect(f.calls.map((call) => call[0])).toEqual(["spawn"]);
+    expect(readFileSync(path.join(f.root, ".next", "BUILD_ID"), "utf8")).toBe("previous-good-build");
+    expect(existsSync(path.join(f.root, ".next", "partial-chunk.js"))).toBe(false);
+    expect(existsSync(path.join(f.root, ".next-backup"))).toBe(false);
+    expect(f.messages.join("\n")).toContain("Restored previous prepared Release from .next-backup");
+  });
+
+  it("keeps an intact .next-backup when a subsequent build starts over a broken .next and also fails", async () => {
+    const f = fixture({ skipBuild: false });
+    rmSync(path.join(f.root, ".next"), { recursive: true, force: true });
+    writePrivateFile(path.join(f.root, ".next", "partial.tmp"), "broken-first-build");
+    writePrivateFile(path.join(f.root, ".next-backup", "BUILD_ID"), "original-good-build");
+    writePrivateFile(
+      path.join(f.root, ".next-backup", "server", "instrumentation.js.nft.json"),
+      JSON.stringify({ version: 1, files: [] }),
+    );
+    f.options.command = (_binary, args) => ({ status: args[1] === "build" ? 2 : 0 });
+
+    await expect(runBackground("start", f.options)).rejects.toThrow("failed (2)");
+    expect(readFileSync(path.join(f.root, ".next", "BUILD_ID"), "utf8")).toBe("original-good-build");
+    expect(existsSync(path.join(f.root, ".next-backup"))).toBe(false);
+  });
+
+  it("refuses a redirected symlinked .next-backup directory during login recovery", async () => {
+    const f = fixture();
+    f.manager.enabled = true;
+    rmSync(path.join(f.root, ".next"), { recursive: true, force: true });
+    const outside = path.join(f.root, "outside-release");
+    writePrivateFile(path.join(outside, "BUILD_ID"), "outside-build");
+    try {
+      symlinkSync(outside, path.join(f.root, ".next-backup"), process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      return;
+    }
+
+    await expect(runBackground("login", f.options)).rejects.toThrow("redirected startup/state path");
+    expect(f.calls).toEqual([]);
+  });
+
+  it("reports a missing prepared build when neither .next nor .next-backup is prepared on login", async () => {
+    const f = fixture();
+    f.manager.enabled = true;
+    rmSync(path.join(f.root, ".next", "BUILD_ID"));
+    writePrivateFile(path.join(f.root, ".next-backup", "partial.tmp"), "no-build-id");
+    await expect(runBackground("login", f.options)).rejects.toThrow("never builds or migrates");
+    expect(f.calls).toEqual([]);
+  });
+
+  it("retries transient Windows cold-boot ETIMEDOUT process inspection on login and avoids repeated inspect calls during readiness polling", async () => {
+    let elapsed = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => elapsed);
+    const f = fixture({
+      startupTimeoutMs: 5_000,
+      sleep: async (ms) => { elapsed += ms; },
+    });
+    f.manager.enabled = true;
+    f.existing({}, { owned: false, isNext: false, created: "new-boot-system-process" });
+    f.options.portIsOpen = async () => false;
+
+    let existingAttempts = 0;
+    let childInspectCalls = 0;
+    let readyCalls = 0;
+    const baseInspect = f.options.inspect;
+    f.options.inspect = (pid) => {
+      if (pid === 3900) {
+        existingAttempts += 1;
+        if (existingAttempts === 1) {
+          throw Object.assign(new Error("Cannot inspect managed process with powershell.exe (ETIMEDOUT)."), { code: "ETIMEDOUT" });
+        }
+        return baseInspect(pid);
+      }
+      childInspectCalls += 1;
+      if (childInspectCalls === 1) {
+        throw Object.assign(new Error("Cannot inspect managed process with powershell.exe (ETIMEDOUT)."), { code: "ETIMEDOUT" });
+      }
+      return baseInspect(pid);
+    };
+    f.options.httpReady = async () => {
+      readyCalls += 1;
+      return readyCalls >= 5;
+    };
+
+    await runBackground("login", f.options);
+    expect(existingAttempts).toBe(2);
+    expect(readyCalls).toBe(5);
+    // 1 transient timeout + 1 initial capture + 1 post-readiness confirmation (not 1 per HTTP poll).
+    expect(childInspectCalls).toBe(3);
+    expect(existsSync(f.pidFile)).toBe(true);
+    expect(JSON.parse(readFileSync(f.pidFile, "utf8")).pid).toBe(4101);
+  });
+
+  it("merges Windows login PATH without leaving duplicate Path and PATH environment keys", async () => {
+    const f = fixture({
+      environment: { Path: "C:\\Windows\\System32;C:\\custom\\bin" },
+    });
+    f.manager.enabled = true;
+    f.manager.authorize = () => ({ pathEntries: ["C:\\Program Files\\nodejs", "C:\\Program Files\\Git\\cmd"] });
+
+    await runBackground("login", f.options);
+    const childEnv = f.children[0].spawnOptions.env;
+    const pathKeys = Object.keys(childEnv).filter((key) => key.toLowerCase() === "path");
+    expect(pathKeys).toEqual(["PATH"]);
+    expect(childEnv.PATH).toBe("C:\\Program Files\\nodejs;C:\\Program Files\\Git\\cmd;C:\\Windows\\System32;C:\\custom\\bin");
+  });
+
+  it.each(["missing-traces", "boot-crash"])(
+    "falls back to .next-backup on login when an interrupted build wrote BUILD_ID but failed (%s)",
+    async (mode) => {
+      const f = fixture();
+      f.manager.enabled = true;
+      // Simulate interruption AFTER Next.js wrote BUILD_ID (line 1588) but BEFORE build finalized.
+      writePrivateFile(path.join(f.root, ".next", "BUILD_ID"), "incomplete-late-build");
+      if (mode === "missing-traces") {
+        rmSync(path.join(f.root, ".next", "server", "instrumentation.js.nft.json"));
+      }
+      writePrivateFile(path.join(f.root, ".next-backup", "BUILD_ID"), "known-good-backup");
+      writePrivateFile(
+        path.join(f.root, ".next-backup", "server", "instrumentation.js.nft.json"),
+        JSON.stringify({ version: 1, files: [] }),
+      );
+      if (mode === "boot-crash") {
+        const baseSpawn = f.options.spawn;
+        let spawns = 0;
+        f.options.spawn = (binary, args, spawnOptions) => {
+          const child = baseSpawn(binary, args, spawnOptions);
+          if (++spawns === 1) f.exit(child, 1);
+          return child;
+        };
+      }
+
+      await runBackground("login", f.options);
+      expect(readFileSync(path.join(f.root, ".next", "BUILD_ID"), "utf8")).toBe("known-good-backup");
+      expect(existsSync(path.join(f.root, ".next-backup"))).toBe(false);
+      expect(existsSync(f.pidFile)).toBe(true);
+      expect(f.messages.join("\n")).toContain("falling back to previous prepared Release backup");
+    },
   );
 });

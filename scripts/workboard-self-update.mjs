@@ -13,6 +13,8 @@ import {
   writePrivateFile,
 } from "./autostart.mjs";
 import { runBackground } from "./codeboard-background.mjs";
+import { resolveNextDistDir } from "./next-output.mjs";
+import { hasPreparedRelease } from "./release-backup.mjs";
 
 const ALLOWED_GIT_ENV_KEYS_LOWER = new Set([
   "path",
@@ -382,10 +384,16 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
             }
           }
         }
-        await runBackground("start", { root, environment: loadRuntimeEnvironment(root, process.env) });
+        const recoveryEnv = loadRuntimeEnvironment(root, process.env);
+        delete recoveryEnv.NODE_ENV;
+        const distName = resolveNextDistDir(recoveryEnv.WORKBOARD_NEXT_DIST_DIR ?? "");
+        const canSkipBuild = hasPreparedRelease(path.join(root, distName));
+        await runBackground("start", { root, environment: recoveryEnv, skipBuild: canSkipBuild });
         recoveryNote = pulled && !hasNewMigrations
           ? " Restored previous commit and restarted Work Board."
-          : " Restarted Work Board.";
+          : canSkipBuild
+            ? " Restored previous build and restarted Work Board."
+            : " Restarted Work Board.";
       } catch (recoveryError) {
         recoveryNote = ` Recovery restart also failed (${sanitizeError(recoveryError)}). Run "npm run background:start" from a terminal.`;
       }

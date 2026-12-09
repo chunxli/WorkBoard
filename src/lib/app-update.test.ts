@@ -257,6 +257,49 @@ describe("Git-backed app update inspection", () => {
     expect(deadProgress?.status).toBe("failed");
     expect(deadProgress?.error).toContain("exited unexpectedly");
 
+    // Ancient active status with a live (reused) PID -> also marked failed after max age.
+    await writeFile(
+      statusPath,
+      JSON.stringify({
+        id: "upd-reused-pid",
+        status: "building",
+        startedAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+        finishedAt: null,
+        fromCommit: commitA.sha,
+        toCommit: commitB.sha,
+        installedDependencies: false,
+        error: null,
+        message: "Building",
+        pid: process.pid,
+      }),
+    );
+    const reusedPidProgress = readAppUpdateProgress(root);
+    expect(reusedPidProgress?.status).toBe("failed");
+    expect(reusedPidProgress?.error).toContain("exited unexpectedly");
+
+    // Stale checking status with no PID recorded (trampoline failed before handing off) -> failed after 60s.
+    const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    await writeFile(
+      statusPath,
+      JSON.stringify({
+        id: "upd-no-pid",
+        status: "checking",
+        startedAt: twoMinutesAgo,
+        updatedAt: twoMinutesAgo,
+        finishedAt: null,
+        fromCommit: commitA.sha,
+        toCommit: commitB.sha,
+        installedDependencies: false,
+        error: null,
+        message: "Starting",
+        pid: null,
+      }),
+    );
+    const missingPidProgress = readAppUpdateProgress(root);
+    expect(missingPidProgress?.status).toBe("failed");
+    expect(missingPidProgress?.error).toContain("exited unexpectedly");
+
     // Symlinked status file -> ignored safely.
     const outsideFile = path.join(root, "outside.json");
     await writeFile(outsideFile, "{}");

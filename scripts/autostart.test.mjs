@@ -556,6 +556,23 @@ describe("owned lifecycle state", () => {
     expect(readFileSync(file, "utf8")).toBe(content);
   });
 
+  it("recovers a stale lock from before the current OS boot even if its PID was reused by a live process", async () => {
+    const root = fixture();
+    const file = path.join(root, "data", "codeboard.lifecycle.lock");
+    const fakeNow = 2_000_000_000_000;
+    const bootTime = fakeNow - 60_000; // OS booted 60 seconds ago
+    writePrivateFile(file, JSON.stringify({ pid: 123, token: "pre-boot-command", startedAt: bootTime - 30_000 }));
+    await expect(
+      withLifecycleLock(root, () => "recovered-after-reboot", {
+        now: () => fakeNow,
+        uptimeSeconds: () => 60,
+        isAlive: () => true,
+        timeoutMs: 0,
+      }),
+    ).resolves.toBe("recovered-after-reboot");
+    expect(existsSync(file)).toBe(false);
+  });
+
   it("old cleanup preserves a replacement lock and fences further mutations", async () => {
     const root = fixture();
     const file = path.join(root, "data", "codeboard.lifecycle.lock");

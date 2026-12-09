@@ -72,6 +72,8 @@ const REMOTE_CHECK_TTL_MS = 10 * 60 * 1000;
 const MANUAL_REFRESH_COOLDOWN_MS = 4_000;
 const MAX_STATE_FILE_BYTES = 64 * 1024;
 const STALE_UPDATER_GRACE_MS = 12_000;
+const STALE_NO_PID_GRACE_MS = 60_000;
+const MAX_ACTIVE_UPDATE_AGE_MS = 20 * 60 * 1000;
 
 const updateProgressSchema = z.object({
   id: z.string().min(1).max(128),
@@ -242,8 +244,11 @@ export function readAppUpdateProgress(root = process.cwd()): AppUpdateProgress |
   const progress = parsed.data;
   if (ACTIVE_UPDATE_STATES.has(progress.status)) {
     const updatedMs = Date.parse(progress.updatedAt);
-    const stale = Number.isFinite(updatedMs) && Date.now() - updatedMs > STALE_UPDATER_GRACE_MS;
-    if (progress.pid && !processIsAlive(progress.pid) && stale) {
+    const ageMs = Number.isFinite(updatedMs) ? Date.now() - updatedMs : 0;
+    const stale = ageMs > STALE_UPDATER_GRACE_MS;
+    const missingPidTimedOut = progress.pid === null && ageMs > STALE_NO_PID_GRACE_MS;
+    const timedOut = ageMs > MAX_ACTIVE_UPDATE_AGE_MS;
+    if ((progress.pid && !processIsAlive(progress.pid) && stale) || missingPidTimedOut || timedOut) {
       return {
         ...progress,
         status: "failed",
@@ -609,12 +614,26 @@ export async function triggerAppSelfUpdate(options: { root?: string } = {}): Pro
           resolve(code);
         });
       });
+      if (trampolineExit !== 0) {
+        throw new Error(`Background updater launcher exited with code ${trampolineExit ?? "unknown"}.`);
+      }
+    } catch (launchError) {
+      const errorMessage = launchError instanceof Error ? launchError.message : "Failed to launch background updater.";
+      try {
+        writeStatusFileAtomic(statusFile, {
+          ...progress,
+          status: "failed",
+          updatedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          error: errorMessage,
+          message: "Update failed to launch.",
+        });
+      } catch {
+        // Ignore secondary status write errors; propagate the original launch failure.
+      }
+      throw launchError;
     } finally {
       closeSync(logFd);
-    }
-
-    if (trampolineExit !== 0) {
-      throw new Error(`Background updater launcher exited with code ${trampolineExit ?? "unknown"}.`);
     }
 
     const latestProgress = readAppUpdateProgress(root) ?? progress;

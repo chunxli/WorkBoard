@@ -15,17 +15,27 @@ import { nextHostnameArgs, resolveRuntimeAuthMode } from "./auth-mode.mjs";
 import { protectRuntimeTraces } from "./protect-runtime-traces.mjs";
 import { resolveNextDistDir } from "./next-output.mjs";
 import {
+  discardPreparedReleaseBackup,
+  hasPreparedRelease,
+  preservePreparedReleaseForBuild,
+  resolveNextBackupDir,
+  restorePreparedReleaseFromBackup,
+  restorePreparedReleaseIfMissing,
+} from "./release-backup.mjs";
+import {
   assertSafePath, createAutostartManager, ensurePrivateDirectory, ensurePrivateFilePermissions,
   isPositivePid, isProcessAlive, loadRuntimeEnvironment, readOptionalText,
   resolveAutostartEnabled, withLifecycleLock, writePrivateFile,
 } from "./autostart.mjs";
 
-function checkedResult(binary, args) {
+function checkedResult(binary, args, timeout = 25_000) {
   const result = spawnSync(binary, args, {
-    encoding: "utf8", windowsHide: true, timeout: 10_000,
+    encoding: "utf8", windowsHide: true, timeout,
   });
   if (result.error || result.status !== 0) {
-    throw new Error(`Cannot inspect managed process with ${path.basename(binary)} (${result.error?.code ?? result.status}).`);
+    const error = new Error(`Cannot inspect managed process with ${path.basename(binary)} (${result.error?.code ?? result.status}).`);
+    if (result.error?.code) error.code = result.error.code;
+    throw error;
   }
   return result.stdout.trim();
 }
@@ -250,15 +260,37 @@ export async function runBackground(action, options = {}) {
         return null;
       }
       const delimiter = platform === "win32" ? ";" : ":";
-      environment = { ...environment, PATH: [...new Set([
+      const existingPath = Object.entries(environment).find(([key]) =>
+        platform === "win32" ? key.toLowerCase() === "path" : key === "PATH",
+      )?.[1] ?? "";
+      const mergedPath = [...new Set([
         ...authorization.pathEntries,
-        ...(environment.PATH ?? environment.Path ?? "").split(delimiter),
-      ].filter(Boolean))].join(delimiter) };
+        ...existingPath.split(delimiter),
+      ].filter(Boolean))].join(delimiter);
+      const nextEnvironment = { ...environment };
+      if (platform === "win32") {
+        for (const key of Object.keys(nextEnvironment)) {
+          if (key.toLowerCase() === "path") delete nextEnvironment[key];
+        }
+      }
+      nextEnvironment.PATH = mergedPath;
+      environment = nextEnvironment;
     }
     const mode = resolveRuntimeAuthMode(environment);
     const existing = readPid();
     if (existing) {
-      if (identity(existing, { recoverReusedPid: true })) {
+      let existingInstance;
+      try {
+        existingInstance = identity(existing, { recoverReusedPid: true });
+      } catch (inspectError) {
+        if (login && inspectError?.code === "ETIMEDOUT") {
+          await sleep(1_000);
+          existingInstance = identity(existing, { recoverReusedPid: true });
+        } else {
+          throw inspectError;
+        }
+      }
+      if (existingInstance) {
         if (!(await ready())) throw new Error("The managed Work Board process is alive but not HTTP-ready; inspect background:logs.");
         if (!identity(existing)) throw new Error("The managed process instance exited during its HTTP readiness check.");
         assertOwner();
@@ -271,117 +303,198 @@ export async function runBackground(action, options = {}) {
     if (await portIsOpen()) {
       throw new Error(`Port ${port} is already in use by an unmanaged process. Stop it from its original owner; Work Board will not adopt or kill it.`);
     }
+    const distName = resolveNextDistDir(environment.WORKBOARD_NEXT_DIST_DIR ?? "");
+    const distPath = path.join(root, distName);
+    const backupPath = path.join(root, resolveNextBackupDir(distName));
+    let rollbackBackupOnFailure = false;
+    const restoreBackupOnFailure = async () => {
+      if (!rollbackBackupOnFailure) return;
+      rollbackBackupOnFailure = false;
+      try {
+        await restorePreparedReleaseFromBackup(root, distName, { output, sleep });
+      } catch (restoreError) {
+        output.error(`[Work Board] Could not restore previous Release backup: ${restoreError.message}`);
+      }
+    };
     if (!login && !options.skipBuild) {
       options.onPhase?.("building");
       output.log("[Work Board] Generating Prisma client...");
       run(process.execPath, [prismaBin, "generate"], environment);
       output.log("[Work Board] Applying database migrations...");
       run(process.execPath, [prismaBin, "migrate", "deploy"], environment);
-      output.log("[Work Board] Building release...");
-      run(process.execPath, [nextBin, "build"], environment);
+      rollbackBackupOnFailure = await preservePreparedReleaseForBuild(root, distName, { sleep });
+      try {
+        output.log("[Work Board] Building release...");
+        run(process.execPath, [nextBin, "build"], environment);
+        if (!hasPreparedRelease(distPath)) {
+          throw new Error(`next build did not produce ${path.join(distName, "BUILD_ID")}.`);
+        }
+      } catch (buildError) {
+        await restoreBackupOnFailure();
+        throw buildError;
+      }
+    } else {
+      await restorePreparedReleaseIfMissing(root, distName, { output, sleep });
     }
     options.onPhase?.("starting");
-    if (!existsSync(path.join(root, resolveNextDistDir(environment.WORKBOARD_NEXT_DIST_DIR ?? ""), "BUILD_ID")) || !existsSync(nextBin)) {
+    if (!hasPreparedRelease(distPath) || !existsSync(nextBin)) {
       throw new Error("No prepared Work Board Release found. Run npm run background:start explicitly to prepare it; login startup never builds or migrates.");
     }
-    const tracing = await protectRuntimeTraces(root, environment);
-    output.log(`[Work Board] Checked ${tracing.traces} deployment traces; removed ${tracing.removedPrivateReferences} host-private references.`);
-    ensurePrivateDirectory(dataDir);
-    ensurePrivateFilePermissions(path.join(root, ".env"));
-    const rawDatabaseUrl = String(environment.DATABASE_URL ?? "file:./dev.db").trim();
-    if (rawDatabaseUrl.toLowerCase().startsWith("file:")) {
-      const filePart = rawDatabaseUrl.slice("file:".length).split("?")[0]?.trim();
-      if (filePart && filePart !== ":memory:") {
-        const dbPath = path.isAbsolute(filePart) ? path.resolve(filePart) : path.resolve(root, filePart);
-        for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
-          ensurePrivateFilePermissions(candidate);
-        }
-      }
-    }
-    assertSafePath(stdoutLog);
-    assertSafePath(stderrLog);
-    const stdout = openSync(stdoutLog, "a", 0o600);
-    const stderr = openSync(stderrLog, "a", 0o600);
     const supervised = login && platform !== "win32";
-    let child;
-    try {
-      assertOwner();
-      child = spawnProcess(process.execPath, [nextBin, "start", "-p", String(port), ...nextHostnameArgs(environment)], {
-        cwd: root, detached: !supervised, windowsHide: true,
-        stdio: ["ignore", stdout, stderr], env: environment,
-      });
-    } finally {
-      closeSync(stdout);
-      closeSync(stderr);
-    }
-    let exited = false;
-    let spawnError;
-    let stopping = false;
-    const completion = new Promise((resolve) => {
-      child.once("error", (error) => { spawnError = error; exited = true; resolve(1); });
-      child.once("exit", (code, signal) => {
-        exited = true;
-        resolve(code ?? (stopping && signal ? 0 : 1));
-      });
-    });
-    const forwardSignal = (signal) => {
-      stopping = true;
-      child.kill(signal);
-    };
-    const onTerm = () => forwardSignal("SIGTERM");
-    const onInt = () => forwardSignal("SIGINT");
-    if (supervised) {
-      process.once("SIGTERM", onTerm);
-      process.once("SIGINT", onInt);
-    }
-    const removeSignalHandlers = () => {
-      process.removeListener("SIGTERM", onTerm);
-      process.removeListener("SIGINT", onInt);
-    };
-    let state;
-    try {
-      if (!isPositivePid(child.pid)) {
-        await completion;
-        throw new Error(`Cannot launch Work Board (${spawnError?.code ?? "missing child PID"}).`);
-      }
-      const deadline = Date.now() + startupTimeout;
-      let current;
-      let healthy = false;
-      while (!exited && Date.now() < deadline) {
-        current = inspect(child.pid);
-        if (current?.owned && current.root === root && current.isNext &&
-          current.executable === realpathSync(process.execPath) &&
-          typeof current.created === "string" && current.created &&
-          await ready() && !exited) {
-          const confirmed = inspect(child.pid);
-          if (!confirmed?.owned || !confirmed.isNext || confirmed.root !== root ||
-            confirmed.executable !== current.executable || confirmed.created !== current.created) {
-            throw new Error("The new managed process instance changed during its HTTP readiness check.");
+    const launchPreparedRelease = async () => {
+      const tracing = await protectRuntimeTraces(root, environment);
+      output.log(`[Work Board] Checked ${tracing.traces} deployment traces; removed ${tracing.removedPrivateReferences} host-private references.`);
+      ensurePrivateDirectory(dataDir);
+      ensurePrivateFilePermissions(path.join(root, ".env"));
+      const rawDatabaseUrl = String(environment.DATABASE_URL ?? "file:./dev.db").trim();
+      if (rawDatabaseUrl.toLowerCase().startsWith("file:")) {
+        const filePart = rawDatabaseUrl.slice("file:".length).split("?")[0]?.trim();
+        if (filePart && filePart !== ":memory:") {
+          const dbPath = path.isAbsolute(filePart) ? path.resolve(filePart) : path.resolve(root, filePart);
+          for (const candidate of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+            ensurePrivateFilePermissions(candidate);
           }
-          current = confirmed;
-          healthy = true;
-          break;
         }
-        await sleep(100);
       }
-      if (!healthy) throw new Error(`Work Board did not become HTTP-ready within ${startupTimeout / 1_000}s. Check ${stderrLog}${spawnError ? ` (${spawnError.code})` : ""}.`);
-      state = {
-        pid: child.pid, startedAt: new Date().toISOString(), port, root,
-        nodePath: current.executable, processInstance: current.created,
-        mode: supervised ? "supervised" : "detached", generation: randomUUID(),
+      assertSafePath(stdoutLog);
+      assertSafePath(stderrLog);
+      let stdout;
+      let stderr;
+      let child;
+      try {
+        stdout = openSync(stdoutLog, "a", 0o600);
+        stderr = openSync(stderrLog, "a", 0o600);
+        assertOwner();
+        child = spawnProcess(process.execPath, [nextBin, "start", "-p", String(port), ...nextHostnameArgs(environment)], {
+          cwd: root, detached: !supervised, windowsHide: true,
+          stdio: ["ignore", stdout, stderr], env: environment,
+        });
+      } finally {
+        if (stdout !== undefined) closeSync(stdout);
+        if (stderr !== undefined) closeSync(stderr);
+      }
+      let exited = false;
+      let spawnError;
+      let stopping = false;
+      const completion = new Promise((resolve) => {
+        child.once("error", (error) => { spawnError = error; exited = true; resolve(1); });
+        child.once("exit", (code, signal) => {
+          exited = true;
+          resolve(code ?? (stopping && signal ? 0 : 1));
+        });
+      });
+      const forwardSignal = (signal) => {
+        stopping = true;
+        child.kill(signal);
       };
-      assertOwner();
-      writePrivateFile(pidFile, `${JSON.stringify(state, null, 2)}\n`);
-    } catch (error) {
-      removeSignalHandlers();
-      if (!exited && isPositivePid(child.pid) && alive(child.pid)) {
-        // This is our still-attached ChildProcess, not a PID recovered from disk.
-        child.kill("SIGTERM");
-        await Promise.race([completion, sleep(stopTimeout)]);
-        if (!exited) throw new Error(`${error.message} The spawned process could not be stopped; inspect PID ${child.pid}.`);
+      const onTerm = () => forwardSignal("SIGTERM");
+      const onInt = () => forwardSignal("SIGINT");
+      if (supervised) {
+        process.once("SIGTERM", onTerm);
+        process.once("SIGINT", onInt);
       }
-      throw error;
+      const removeSignalHandlers = () => {
+        process.removeListener("SIGTERM", onTerm);
+        process.removeListener("SIGINT", onInt);
+      };
+      let state;
+      try {
+        if (!isPositivePid(child.pid)) {
+          await completion;
+          throw new Error(`Cannot launch Work Board (${spawnError?.code ?? "missing child PID"}).`);
+        }
+        const deadline = Date.now() + startupTimeout;
+        let current = null;
+        let healthy = false;
+        let lastInspectError = null;
+        while (!exited && Date.now() < deadline) {
+          if (!current) {
+            try {
+              const inspected = inspect(child.pid);
+              lastInspectError = null;
+              if (inspected?.owned && inspected.root === root && inspected.isNext &&
+                inspected.executable === realpathSync(process.execPath) &&
+                typeof inspected.created === "string" && inspected.created) {
+                current = inspected;
+              }
+            } catch (inspectError) {
+              if (!login || inspectError?.code !== "ETIMEDOUT") throw inspectError;
+              lastInspectError = inspectError;
+              await sleep(100);
+              continue;
+            }
+          }
+          if (current && await ready() && !exited) {
+            let confirmed;
+            try {
+              confirmed = inspect(child.pid);
+              lastInspectError = null;
+            } catch (inspectError) {
+              if (!login || inspectError?.code !== "ETIMEDOUT") throw inspectError;
+              lastInspectError = inspectError;
+              await sleep(100);
+              continue;
+            }
+            if (!confirmed?.owned || !confirmed.isNext || confirmed.root !== root ||
+              confirmed.executable !== current.executable || confirmed.created !== current.created) {
+              throw new Error("The new managed process instance changed during its HTTP readiness check.");
+            }
+            current = confirmed;
+            healthy = true;
+            break;
+          }
+          await sleep(100);
+        }
+        if (!healthy) {
+          if (lastInspectError) throw lastInspectError;
+          throw new Error(`Work Board did not become HTTP-ready within ${startupTimeout / 1_000}s. Check ${stderrLog}${spawnError ? ` (${spawnError.code})` : ""}.`);
+        }
+        state = {
+          pid: child.pid, startedAt: new Date().toISOString(), port, root,
+          nodePath: current.executable, processInstance: current.created,
+          mode: supervised ? "supervised" : "detached", generation: randomUUID(),
+        };
+        assertOwner();
+        writePrivateFile(pidFile, `${JSON.stringify(state, null, 2)}\n`);
+      } catch (error) {
+        removeSignalHandlers();
+        if (!exited && isPositivePid(child.pid) && alive(child.pid)) {
+          // This is our still-attached ChildProcess, not a PID recovered from disk.
+          child.kill("SIGTERM");
+          await Promise.race([
+            completion,
+            new Promise((resolve) => queueMicrotask(() => {
+              if (!exited) resolve(sleep(stopTimeout));
+            })),
+          ]);
+          if (!exited) {
+            const unstoppableError = new Error(`${error.message} The spawned process could not be stopped; inspect PID ${child.pid}.`);
+            unstoppableError.unstoppable = true;
+            throw unstoppableError;
+          }
+        }
+        throw error;
+      }
+      return { child, completion, state, removeSignalHandlers };
+    };
+
+    let launched;
+    try {
+      launched = await launchPreparedRelease();
+    } catch (startupError) {
+      if (!startupError?.unstoppable) {
+        if (rollbackBackupOnFailure) {
+          await restoreBackupOnFailure();
+        } else if (login && hasPreparedRelease(backupPath)) {
+          output.error(`[Work Board] Startup from ${distName} failed (${startupError.message}); falling back to previous prepared Release backup.`);
+          await restorePreparedReleaseFromBackup(root, distName, { output, sleep });
+          launched = await launchPreparedRelease();
+        }
+      }
+      if (!launched) throw startupError;
     }
+    const { child, completion, state, removeSignalHandlers } = launched;
+    await discardPreparedReleaseBackup(root, distName, { output, sleep });
     output.log(`Work Board started ${supervised ? "under the user service manager" : "in the background"} (PID ${child.pid}) at http://localhost:${port}.`);
     if (mode === "local") output.log("Login-free local mode is bound to 127.0.0.1 only.");
     output.log(`Logs: ${stdoutLog} and ${stderrLog}`);

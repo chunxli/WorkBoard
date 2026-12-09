@@ -12,6 +12,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -174,10 +175,23 @@ export async function withLifecycleLock(root, callback, options = {}) {
   ensurePrivateDirectory(directory);
   const file = path.join(directory, "codeboard.lifecycle.lock");
   const token = randomUUID();
-  const record = JSON.stringify({ pid: process.pid, token });
+  const now = options.now ?? (() => Date.now());
+  const uptimeSeconds = options.uptimeSeconds ?? (() => os.uptime());
+  const record = JSON.stringify({ pid: process.pid, token, startedAt: now() });
   const timeout = options.timeoutMs ?? 120_000;
   const alive = options.isAlive ?? isProcessAlive;
-  const began = Date.now();
+  const began = now();
+  const isFromPreviousBoot = (owner) => {
+    const bootCutoffMs = now() - uptimeSeconds() * 1_000 - 5_000;
+    if (typeof owner?.startedAt === "number" && Number.isFinite(owner.startedAt)) {
+      return owner.startedAt < bootCutoffMs;
+    }
+    try {
+      return statSync(file).mtimeMs < bootCutoffMs;
+    } catch {
+      return false;
+    }
+  };
   for (;;) {
     assertSafePath(file);
     try {
@@ -202,13 +216,13 @@ export async function withLifecycleLock(root, callback, options = {}) {
       owner &&
       isPositivePid(owner.pid) &&
       typeof owner.token === "string" &&
-      !alive(owner.pid) &&
+      (isFromPreviousBoot(owner) || !alive(owner.pid)) &&
       readOptionalText(file) === previous
     ) {
       rmSync(file);
       continue;
     }
-    if (Date.now() - began >= timeout) {
+    if (now() - began >= timeout) {
       throw new Error(
         `Another background command holds ${file}. If its owner is no longer running, remove this stale lock and retry.`,
       );
@@ -319,7 +333,7 @@ WantedBy=default.target
 
 function runCommand(command, args) {
   return spawnSync(command, args, {
-    encoding: "utf8", windowsHide: true, timeout: 15_000,
+    encoding: "utf8", windowsHide: true, timeout: 30_000,
   });
 }
 
@@ -463,9 +477,9 @@ export function createAutostartManager(options = {}) {
     return true;
   }
 
-  function status() {
+  function status(preloadedState) {
     requireSupported();
-    const state = readRegistration();
+    const state = preloadedState !== undefined ? preloadedState : readRegistration();
     const actual = readNative();
     if (actual !== null && (!state || actual !== (platform === "win32" ? registryCommand : state.definition))) {
       throw new Error(`Conflicting autostart entry; refusing to overwrite/remove it: ${nativeFile}.`);
@@ -614,7 +628,7 @@ export function createAutostartManager(options = {}) {
 
   function authorize(generation) {
     const state = readRegistration();
-    if (!state?.enabled || state.generation !== generation || !status().enabled) return null;
+    if (!state?.enabled || state.generation !== generation || !status(state).enabled) return null;
     return state;
   }
 
