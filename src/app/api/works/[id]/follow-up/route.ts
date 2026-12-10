@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { NextRequest, NextResponse } from "next/server";
+import { APP_UPDATE_IN_PROGRESS_RUN_ERROR, isAppUpdateInProgress } from "@/lib/app-update";
 import { prisma } from "@/lib/prisma";
 import { getSessionUserId } from "@/lib/session";
 import { followUpWorkSchema } from "@/lib/validation";
@@ -30,6 +31,9 @@ export async function POST(
 ) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (isAppUpdateInProgress()) {
+    return NextResponse.json({ error: APP_UPDATE_IN_PROGRESS_RUN_ERROR }, { status: 409 });
+  }
 
   const parsed = followUpWorkSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {

@@ -84,6 +84,10 @@
   --paired-button-hover-border: rgba(113, 229, 186, 0.68);
   --paired-button-hover-background: rgba(29, 118, 87, 0.4);
   --paired-button-hover-foreground: #a7f3d0;
+  --dir-selected-background: rgba(67, 209, 158, 0.22);
+  --dir-selected-border: rgba(67, 209, 158, 0.55);
+  --dir-selected-foreground: #e6fff5;
+  --dir-selected-icon: #71e5ba;
   --table-border: #303a35;
   --table-background: rgba(24, 33, 29, 0.72);
   --table-header-background: rgba(37, 46, 42, 0.72);
@@ -189,6 +193,10 @@
   --paired-button-hover-border: rgba(20, 122, 87, 0.62);
   --paired-button-hover-background: rgba(20, 122, 87, 0.19);
   --paired-button-hover-foreground: #074c34;
+  --dir-selected-background: rgba(20, 122, 87, 0.18);
+  --dir-selected-border: rgba(20, 122, 87, 0.48);
+  --dir-selected-foreground: #07442f;
+  --dir-selected-icon: #0d6b4b;
   --table-border: #c9d5ce;
   --table-background: rgba(240, 246, 243, 0.88);
   --table-header-background: rgba(226, 236, 231, 0.92);
@@ -502,6 +510,22 @@ body::before {
 .work-composer-panel {
   background: var(--composer-background);
   backdrop-filter: none;
+}
+
+.root-dir-entry[data-selected="true"] {
+  background: var(--dir-selected-background);
+  box-shadow:
+    inset 3px 0 0 var(--accent),
+    inset 0 0 0 1px var(--dir-selected-border);
+}
+
+.root-dir-entry[data-selected="true"] .root-dir-entry-button {
+  color: var(--dir-selected-foreground);
+  font-weight: 600;
+}
+
+.root-dir-entry[data-selected="true"] .root-dir-entry-icon {
+  color: var(--dir-selected-icon);
 }
 
 .ui-input {

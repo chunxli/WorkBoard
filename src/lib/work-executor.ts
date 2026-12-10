@@ -19,6 +19,7 @@ import {
 import { startCopilotSdkRun } from "@/lib/copilot-sdk-runner";
 import { caseIqRunAlreadyFinalizing, CaseIqRunUnconfirmedError } from "@/lib/caseiq-errors";
 import { startCaseIqRun } from "@/lib/caseiq-runner";
+import { acquireActiveRunKeepAwake } from "@/lib/keep-awake";
 import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import {
   authorizeCaseIqRunLaunch, persistCaseIqPrelaunchCancellation, prepareCaseIqRunLaunch,
@@ -321,6 +322,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
   let caseIqPreparationFinalizing = false;
   let caseIqCompletionSealed = false;
   let preparation: ReturnType<typeof beginWorkRunPreparation> | undefined;
+  let releaseKeepAwake: (() => void) | undefined;
   const caseIqVersions: CaseIqRunVersion[] = [];
 
   const captureBaseline = () => {
@@ -390,6 +392,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
   };
 
   try {
+    releaseKeepAwake = acquireActiveRunKeepAwake();
     if (run.providerId && (run.providerId !== "caseiq" || engine !== "CASEIQ") ||
         engine === "CASEIQ" && run.providerId !== "caseiq") {
       throw new Error("This Run does not have a supported web runtime binding. Native Terminal sessions cannot be executed as ordinary CLI.");
@@ -799,6 +802,7 @@ export async function executeWorkRun(runId: string): Promise<void> {
       await refreshExperimentStatus(run.experimentVariant!.experimentId);
     }
   } finally {
+    releaseKeepAwake?.();
     releaseCaseIqPreparation?.();
     preparation?.finish();
   }

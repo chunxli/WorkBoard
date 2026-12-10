@@ -330,6 +330,12 @@ async function scheduleInterruptedCaseIqRunChecks(): Promise<Promise<void>[]> {
   return runs.map(scheduleCaseIqRecoveryCheck);
 }
 
+export async function reconcileInterruptedCaseIqRunNow(
+  run: Pick<InterruptedRun, "id" | "copilotSessionId">,
+): Promise<void> {
+  await scheduleCaseIqRecoveryCheck(run);
+}
+
 export async function reconcileInterruptedCaseIqRuns(): Promise<void> {
   const checks = [...caseIqRecoveryChecks.values(), ...await scheduleInterruptedCaseIqRunChecks()];
   await Promise.all(checks);

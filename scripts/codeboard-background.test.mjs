@@ -6,7 +6,9 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { createServer } from "node:net";
+import { createRequire } from "node:module";
 import { inspectManagedProcess, runBackground } from "./codeboard-background.mjs";
+import { countActiveRunsInDatabase } from "./active-runs-guard.mjs";
 import { resolveNextDistDir } from "./next-output.mjs";
 import { resolveAutostartEnabled, withLifecycleLock, writePrivateFile } from "./autostart.mjs";
 
@@ -954,4 +956,55 @@ process.once("SIGTERM", () => server.close(() => process.exit(0)));
       expect(f.messages.join("\n")).toContain("falling back to previous prepared Release backup");
     },
   );
+
+  it.each(["stop", "restart"])(
+    "refuses %s while active or queued Runs exist unless --force is passed",
+    async (action) => {
+      const f = fixture({ activeRunCount: () => 2 });
+      f.existing();
+      f.manager.enabled = true;
+
+      await expect(runBackground(action, f.options)).rejects.toThrow("while 2 active or queued Runs are in progress");
+      expect(f.processes.has(3900)).toBe(true);
+      expect(f.manager.enabled).toBe(true);
+      expect(f.calls).toEqual([]);
+
+      await runBackground(action, { ...f.options, force: true });
+      expect(f.processes.has(3900)).toBe(false);
+    },
+  );
+
+  it("allows restart when the previous managed server is already dead even if active Runs remain in SQLite", async () => {
+    const f = fixture({ activeRunCount: () => 1 });
+    f.existing();
+    f.processes.clear(); // Server already crashed/exited; restart must bring it back for recovery.
+
+    await runBackground("restart", f.options);
+    expect(f.children).toHaveLength(1);
+    expect(existsSync(f.pidFile)).toBe(true);
+  });
+
+  it("counts server-managed PENDING and RUNNING rows from SQLite while ignoring external Terminal sessions", () => {
+    const f = fixture();
+    const dbPath = path.join(f.root, "dev.db");
+    expect(countActiveRunsInDatabase(f.root, { DATABASE_URL: `file:${dbPath}` })).toBe(0);
+    const require = createRequire(import.meta.url);
+    const Database = require("better-sqlite3");
+    const db = new Database(dbPath);
+    try {
+      db.exec('CREATE TABLE "Run" (id TEXT PRIMARY KEY, status TEXT NOT NULL, trigger TEXT NOT NULL)');
+      db.exec(`
+        INSERT INTO "Run" (id, status, trigger) VALUES
+          ('r1', 'SUCCESS', 'WORK'),
+          ('r2', 'FAILED', 'FOLLOW_UP'),
+          ('r3', 'RUNNING', 'WORK'),
+          ('r4', 'PENDING', 'FOLLOW_UP'),
+          ('r5', 'RUNNING', 'TERMINAL_RESUME'),
+          ('r6', 'RUNNING', 'TERMINAL_START')
+      `);
+    } finally {
+      db.close();
+    }
+    expect(countActiveRunsInDatabase(f.root, { DATABASE_URL: `file:${dbPath}` })).toBe(2);
+  });
 });

@@ -1,4 +1,5 @@
 import cron, { type ScheduledTask } from "node-cron";
+import { isAppUpdateInProgress } from "@/lib/app-update";
 import { prisma } from "@/lib/prisma";
 import { jobQueue } from "@/lib/job-queue";
 import { createPendingRun, executeRun } from "@/lib/task-executor";
@@ -17,6 +18,10 @@ const activeJobs =
 globalForScheduler.workboardSchedulerJobs = activeJobs;
 
 async function triggerScheduledTask(taskId: string, repoId: string, waitForPreviousRuns: boolean) {
+  if (isAppUpdateInProgress()) {
+    console.warn(`[scheduler] Skipping scheduled trigger for task ${taskId} while Work Board update is in progress.`);
+    return;
+  }
   const run = await createPendingRun(taskId, "SCHEDULE");
   jobQueue.enqueue(repoId, () => executeRun(run.id), waitForPreviousRuns);
 }

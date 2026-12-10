@@ -1,10 +1,20 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { link, lstat, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { hostname } from "node:os";
+import { link, lstat, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os, { hostname } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { CaseIqIntegrationError, caseIqRunAlreadyFinalizing, caseIqStopAlreadyRequested } from "@/lib/caseiq-errors";
-import { windowsProcessMatchesStartTime } from "@/lib/copilot-process";
+import {
+  isPotentialCopilotLockHolderName,
+  readLiveProcessIdentity,
+  windowsProcessMatchesStartTime,
+} from "@/lib/copilot-process";
+import {
+  assertCopilotSessionNotInUse,
+  CopilotSessionInUseError,
+  processIsAlive,
+} from "@/lib/copilot-session-compat";
 import { jobQueue } from "@/lib/job-queue";
 import { getCaseIqStateRoot } from "@/lib/native-runtime-paths";
 import type { FinalRunArtifactDigests } from "@/lib/run-artifacts";
@@ -288,6 +298,252 @@ async function attemptReachedInvocation(directory: string) {
     await readOptionalCaseIqBridgeJson(path.join(directory, "accept.json")) !== null;
 }
 
+const FORCED_EXIT_CLOCK_SKEW_MS = 5_000;
+
+function isTimestampBeforeCurrentBoot(timestampMs: number): boolean {
+  if (!Number.isFinite(timestampMs)) return false;
+  const uptimeSeconds = os.uptime();
+  if (!Number.isFinite(uptimeSeconds) || uptimeSeconds <= 0) return false;
+  return timestampMs < Date.now() - uptimeSeconds * 1_000 - FORCED_EXIT_CLOCK_SKEW_MS;
+}
+
+async function isSpawnedNativeProcessConfirmedDead(pid: number, spawnTimestampMs: number): Promise<boolean> {
+  if (isTimestampBeforeCurrentBoot(spawnTimestampMs)) return true;
+  let liveness: "alive" | "dead" | "eperm";
+  try {
+    process.kill(pid, 0);
+    liveness = "alive";
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : null;
+    if (code === "ESRCH") liveness = "dead";
+    else if (code === "EPERM") liveness = "eperm";
+    else return false;
+  }
+  if (liveness === "dead") return true;
+  if (liveness === "eperm") return false;
+  if (typeof readLiveProcessIdentity !== "function") return false;
+  try {
+    const identity = await readLiveProcessIdentity(pid);
+    if (identity === null) return !processIsAlive(pid);
+    if (
+      identity.startTimeMs !== null &&
+      Number.isFinite(spawnTimestampMs) &&
+      identity.startTimeMs > spawnTimestampMs + FORCED_EXIT_CLOCK_SKEW_MS
+    ) {
+      return true;
+    }
+    if (
+      identity.name !== null &&
+      typeof isPotentialCopilotLockHolderName === "function" &&
+      !isPotentialCopilotLockHolderName(identity.name)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const MAX_JOURNAL_HEADER_BYTES = 256 * 1024;
+const PRE_SPAWN_FENCE_GRACE_MS = 5_000;
+const ORPHAN_SPAWN_WINDOW_MS = 30_000;
+
+interface JournalSpawnEvidence {
+  home: string;
+  nativePid: number | null;
+  spawnTimestampMs: number | null;
+  nativeResultWithoutSpawn: boolean;
+}
+
+async function readAttemptJournalSpawnEvidence(
+  directory: string,
+  request: BridgeRequest,
+): Promise<JournalSpawnEvidence | null> {
+  const journalPath = path.join(directory, "journal.jsonl");
+  let info;
+  try {
+    info = await lstat(/* turbopackIgnore: true */ journalPath);
+  } catch (error) {
+    if (missing(error)) return null;
+    throw error;
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    throw new Error("CaseIQ journal is not a regular file.");
+  }
+  const bytesToRead = Math.min(info.size, MAX_JOURNAL_HEADER_BYTES);
+  if (bytesToRead === 0) return null;
+  const handle = await open(/* turbopackIgnore: true */ journalPath, "r");
+  let content: string;
+  try {
+    const buffer = Buffer.alloc(bytesToRead);
+    const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+    content = buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+  const lines = content.split("\n");
+  // Ignore a final partial line caused either by our 256 KiB prefix cap or a hard-kill truncation.
+  const completeLineCount = content.endsWith("\n") ? lines.length : lines.length - 1;
+  let expectedSequence = 0;
+  let preparedHome: string | null = null;
+  let nativeSpawn: { pid: number; timestampMs: number } | null = null;
+  let nativeResultWithoutSpawn = false;
+
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(line);
+    } catch (error) {
+      if (index >= completeLineCount) break;
+      throw error;
+    }
+    const frame = nativeBridgeFrameSchema.parse(parsedRaw);
+    assertBridgeCorrelation(frame, request);
+    if (frame.sequence !== ++expectedSequence) {
+      throw new Error("CaseIQ journal sequence is invalid.");
+    }
+    if (frame.kind === "prepared") {
+      if (frame.binding.sessionId !== request.sessionId) {
+        throw new Error("CaseIQ journal prepared binding belongs to another Session.");
+      }
+      preparedHome = frame.binding.home;
+    } else if (frame.kind === "native-spawn") {
+      nativeSpawn = { pid: frame.pid, timestampMs: Date.parse(frame.timestamp) };
+    } else if (frame.kind === "native-result" && frame.pid === null && !nativeSpawn) {
+      nativeResultWithoutSpawn = true;
+    }
+    if (preparedHome && nativeSpawn) {
+      return {
+        home: preparedHome,
+        nativePid: nativeSpawn.pid,
+        spawnTimestampMs: nativeSpawn.timestampMs,
+        nativeResultWithoutSpawn: false,
+      };
+    }
+  }
+
+  if (!preparedHome) return null;
+  return {
+    home: preparedHome,
+    nativePid: null,
+    spawnTimestampMs: null,
+    nativeResultWithoutSpawn,
+  };
+}
+
+/**
+ * When a CaseIQ wrapper was forcefully terminated (e.g. `taskkill /T /F` or an OS reboot) before
+ * `launcher-result.json` / `native-result.json` could be written, confirm that both the tracked
+ * wrapper AND any spawned native Copilot process (plus its isolated session lock) have exited.
+ */
+async function confirmForcedCaseIqTermination(
+  directory: string,
+  request: BridgeRequest,
+): Promise<{ beforeInvocation: boolean } | null> {
+  // Wrapper is already verified dead by caller before entering this helper.
+  const journalPath = path.join(directory, "journal.jsonl");
+  const journalExists = await lstat(/* turbopackIgnore: true */ journalPath)
+    .then(() => true)
+    .catch((error: unknown) => {
+      if (missing(error)) return false;
+      throw error;
+    });
+
+  if (!journalExists) {
+    if (!await attemptReachedInvocation(directory)) {
+      return { beforeInvocation: true };
+    }
+    // Stage 3.5: wrapper wrote invocation.json but never got accept.json or created journal.jsonl.
+    // Fence via cancel.json so any surviving delegate cannot proceed past waitForAcceptance().
+    if (await readOptionalCaseIqBridgeJson(path.join(directory, "accept.json")) === null) {
+      await requestCaseIqBridgeCancellation(directory, request, "shutdown");
+      const stillUnaccepted = await readOptionalCaseIqBridgeJson(path.join(directory, "accept.json")) === null;
+      const stillNoJournal = await lstat(/* turbopackIgnore: true */ journalPath)
+        .then(() => false)
+        .catch((error: unknown) => (missing(error) ? true : (() => { throw error; })()));
+      if (stillUnaccepted && stillNoJournal) {
+        return { beforeInvocation: true };
+      }
+    }
+    return null;
+  }
+
+  const spawnEvidence = await readAttemptJournalSpawnEvidence(directory, request);
+  if (!spawnEvidence) return null;
+
+  if (spawnEvidence.nativePid !== null && spawnEvidence.spawnTimestampMs !== null) {
+    if (!await isSpawnedNativeProcessConfirmedDead(spawnEvidence.nativePid, spawnEvidence.spawnTimestampMs)) {
+      return null;
+    }
+  } else if (!spawnEvidence.nativeResultWithoutSpawn) {
+    // Stage 4: journal has `prepared` (and possibly accept.json), but no `native-spawn` yet.
+    // Fence with cancel.json and wait beyond the delegate's 3s WAM probe budget before confirming
+    // that no late native-spawn occurred.
+    const cancelPath = path.join(directory, "cancel.json");
+    const cancelInfo = await lstat(/* turbopackIgnore: true */ cancelPath)
+      .catch((error: unknown) => (missing(error) ? null : (() => { throw error; })()));
+    if (!cancelInfo) {
+      await requestCaseIqBridgeCancellation(directory, request, "shutdown");
+      return null;
+    }
+    if (!cancelInfo.isFile() || cancelInfo.isSymbolicLink()) return null;
+    if (Date.now() - cancelInfo.mtimeMs < PRE_SPAWN_FENCE_GRACE_MS) {
+      return null;
+    }
+    // Re-read journal after the grace window to confirm no late native-spawn appeared.
+    const rechecked = await readAttemptJournalSpawnEvidence(directory, request);
+    if (!rechecked || rechecked.nativePid !== null) return null;
+  }
+
+  try {
+    await assertCopilotSessionNotInUse(request.sessionId, spawnEvidence.home);
+  } catch (error) {
+    if (error instanceof CopilotSessionInUseError) return null;
+    throw error;
+  }
+
+  return { beforeInvocation: false };
+}
+
+async function stopVerifiedOrphanNativeProcess(
+  directory: string,
+  request: BridgeRequest,
+): Promise<void> {
+  const wrapper = await readRecordedWrapper(directory, request);
+  if (!wrapper || await windowsProcessMatchesStartTime(wrapper.pid, wrapper.startTime)) {
+    // Wrapper is still alive (or untracked); let the bridge delegate handle cancel.json gracefully.
+    return;
+  }
+  const spawnEvidence = await readAttemptJournalSpawnEvidence(directory, request).catch(() => null);
+  if (!spawnEvidence?.nativePid || spawnEvidence.spawnTimestampMs === null) return;
+  const pid = spawnEvidence.nativePid;
+  if (pid === process.pid || !processIsAlive(pid)) return;
+  if (typeof readLiveProcessIdentity !== "function" || typeof isPotentialCopilotLockHolderName !== "function") {
+    return;
+  }
+  const identity = await readLiveProcessIdentity(pid).catch(() => null);
+  if (
+    !identity ||
+    identity.name === null ||
+    !isPotentialCopilotLockHolderName(identity.name) ||
+    identity.startTimeMs === null ||
+    Math.abs(identity.startTimeMs - spawnEvidence.spawnTimestampMs) > ORPHAN_SPAWN_WINDOW_MS
+  ) {
+    return;
+  }
+  if (process.platform === "win32") {
+    const taskkill = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe");
+    await new Promise<void>((resolve) => {
+      execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 10_000 }, () => resolve());
+    });
+  } else {
+    try { process.kill(pid, "SIGTERM"); } catch {}
+  }
+}
+
 async function readRunAttempts(run: LaunchMarker) {
   const { executionPath } = run;
   const directory = path.join(getCaseIqStateRoot(), "requests", run.id);
@@ -334,9 +590,29 @@ export async function inspectInterruptedCaseIqRun(run: InterruptedRun) {
       }
     }
     const exit = await readCaseIqAttemptExit(directory, request);
-    if (!exit || request.trackPromptWrapper && !wrapper ||
-        wrapper && await windowsProcessMatchesStartTime(wrapper.pid, wrapper.startTime)) {
+    if (request.trackPromptWrapper && !wrapper) {
       stopped = false;
+      continue;
+    }
+    if (wrapper && await windowsProcessMatchesStartTime(wrapper.pid, wrapper.startTime)) {
+      stopped = false;
+      continue;
+    }
+    if (!exit) {
+      const forced = request.trackPromptWrapper && wrapper
+        ? await confirmForcedCaseIqTermination(directory, request)
+        : null;
+      if (!forced) {
+        stopped = false;
+        continue;
+      }
+      if (await hasRetryCancellation(directory, request)) cancelled = true;
+      const control = await readOptionalCaseIqBridgeJson(path.join(directory, "cancel.json"));
+      if (control !== null) {
+        const decision = nativeBridgeCancellationSchema.parse(control);
+        assertBridgeCorrelation(decision, request);
+        cancelled ||= decision.reason === "user";
+      }
       continue;
     }
     timedOut ||= exit.native?.timedOut === true && exit.native.error === null && !exit.launcher.scriptError;
@@ -369,6 +645,9 @@ export async function requestInterruptedCaseIqCancellation(run: InterruptedRun) 
       const reason = await requestCaseIqBridgeCancellation(directory, request, "user");
       userCancellation ||= reason === "user";
       priorStop ||= reason !== "user";
+      if (reason === "user") {
+        await stopVerifiedOrphanNativeProcess(directory, request).catch(() => {});
+      }
     }
   }
   if (userCancellation) return;

@@ -1,6 +1,11 @@
-import { copyFile, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, lstat, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  isPotentialCopilotLockHolderName,
+  readLiveProcessIdentity,
+  type LiveProcessIdentity,
+} from "@/lib/copilot-process";
 import { boundNativeSessionHome } from "@/lib/native-session-bindings";
 
 const SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -270,16 +275,124 @@ export async function readCopilotSessionSnapshot(
   };
 }
 
-export function processIsAlive(pid: number): boolean {
+const LIVE_PROCESS_IDENTITY_CACHE_TTL_MS = 10_000;
+const LIVE_PROCESS_IDENTITY_CACHE_MAX = 128;
+const LOCK_CLOCK_SKEW_MS = 5_000;
+
+type CachedProcessIdentityEntry = {
+  identity: LiveProcessIdentity | null;
+  checkedAt: number;
+};
+
+const globalForProcessIdentityCache = globalThis as unknown as {
+  workboardProcessIdentityCache?: Map<number, CachedProcessIdentityEntry>;
+};
+
+function getProcessIdentityCache(): Map<number, CachedProcessIdentityEntry> {
+  if (!globalForProcessIdentityCache.workboardProcessIdentityCache) {
+    globalForProcessIdentityCache.workboardProcessIdentityCache = new Map();
+  }
+  return globalForProcessIdentityCache.workboardProcessIdentityCache;
+}
+
+export function resetProcessIdentityCacheForTests(): void {
+  globalForProcessIdentityCache.workboardProcessIdentityCache?.clear();
+}
+
+type ProcessLiveness = "alive" | "dead" | "eperm";
+
+function probeProcessLiveness(pid: number): ProcessLiveness {
   try {
     process.kill(pid, 0);
-    return true;
+    return "alive";
   } catch (error) {
     const code = error instanceof Error && "code" in error ? error.code : null;
-    if (code === "ESRCH") return false;
-    if (code === "EPERM") return true;
+    if (code === "ESRCH") return "dead";
+    if (code === "EPERM") return "eperm";
     throw error;
   }
+}
+
+export function processIsAlive(pid: number): boolean {
+  return probeProcessLiveness(pid) !== "dead";
+}
+
+function isLockFromPreviousBoot(lockMtimeMs: number): boolean {
+  const uptimeSeconds = os.uptime();
+  if (!Number.isFinite(uptimeSeconds) || uptimeSeconds <= 0) return false;
+  const bootCutoffMs = Date.now() - uptimeSeconds * 1_000 - LOCK_CLOCK_SKEW_MS;
+  return lockMtimeMs < bootCutoffMs;
+}
+
+async function getCachedLiveProcessIdentity(
+  pid: number,
+  lockMtimeMs: number,
+): Promise<LiveProcessIdentity | null> {
+  const now = Date.now();
+  const cache = getProcessIdentityCache();
+  const hit = cache.get(pid);
+  // Bypass cache if the lock file was written or updated near/after our last check.
+  if (
+    hit &&
+    now - hit.checkedAt < LIVE_PROCESS_IDENTITY_CACHE_TTL_MS &&
+    lockMtimeMs <= hit.checkedAt - 1_000
+  ) {
+    return hit.identity;
+  }
+  const identity = typeof readLiveProcessIdentity === "function"
+    ? await readLiveProcessIdentity(pid)
+    : { pid, name: null, startTimeMs: null };
+  if (cache.size >= LIVE_PROCESS_IDENTITY_CACHE_MAX) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(pid, { identity, checkedAt: Date.now() });
+  return identity;
+}
+
+async function isLockFileActivelyHeld(lockPath: string, pid: number): Promise<boolean> {
+  const liveness = probeProcessLiveness(pid);
+  if (liveness === "dead") return false;
+
+  let lockStat;
+  try {
+    lockStat = await lstat(/* turbopackIgnore: true */ lockPath);
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "";
+    if (code === "ENOENT") return false;
+    throw error;
+  }
+  if (!lockStat.isFile() || lockStat.isSymbolicLink()) return true;
+
+  const lockMtimeMs = lockStat.mtimeMs;
+  if (Number.isFinite(lockMtimeMs) && isLockFromPreviousBoot(lockMtimeMs)) {
+    return false;
+  }
+  // An un-signallable (elevated/other-user) post-boot PID must stay fail-closed.
+  if (liveness === "eperm") return true;
+
+  let identity: LiveProcessIdentity | null;
+  try {
+    identity = await getCachedLiveProcessIdentity(pid, lockMtimeMs);
+  } catch {
+    // Fail closed if OS process inspection is temporarily unavailable.
+    return true;
+  }
+
+  if (identity === null) {
+    return probeProcessLiveness(pid) !== "dead";
+  }
+  if (
+    identity.startTimeMs !== null &&
+    Number.isFinite(lockMtimeMs) &&
+    identity.startTimeMs > lockMtimeMs + LOCK_CLOCK_SKEW_MS
+  ) {
+    return false;
+  }
+  if (identity.name !== null && !isPotentialCopilotLockHolderName(identity.name)) {
+    return false;
+  }
+  return true;
 }
 
 async function assertSessionNotInUse(directory: string): Promise<void> {
@@ -287,13 +400,14 @@ async function assertSessionNotInUse(directory: string): Promise<void> {
     if (error.code === "ENOENT") return [];
     throw error;
   });
-  const activePid = entries
-    .map((entry) => /^inuse\.(\d+)\.lock$/i.exec(entry)?.[1])
-    .filter((value): value is string => Boolean(value))
-    .map(Number)
-    .find(processIsAlive);
-  if (activePid !== undefined) {
-    throw new CopilotSessionInUseError(activePid);
+  for (const entry of entries) {
+    const pidMatch = /^inuse\.(\d+)\.lock$/i.exec(entry);
+    if (!pidMatch) continue;
+    const pid = Number(pidMatch[1]);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    if (await isLockFileActivelyHeld(path.join(directory, entry), pid)) {
+      throw new CopilotSessionInUseError(pid);
+    }
   }
 }
 

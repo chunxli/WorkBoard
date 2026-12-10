@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   ArrowUp,
+  Check,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -380,15 +381,24 @@ export default function RootDirectoryPicker({
           </button>
         )}
         <span className="min-w-0 flex-1 truncate font-mono" title={browsePath}>{browsePath || "No root selected"}</span>
-        {browsePath && (
-          <button
-            type="button"
-            onClick={() => onSelect(browsePath)}
-            className="shrink-0 font-semibold text-emerald-400 hover:text-emerald-300"
-          >
-            Use current
-          </button>
-        )}
+        {browsePath && (() => {
+          const currentSelected = Boolean(selectedPath.trim()) && comparablePath(selectedPath) === comparablePath(browsePath);
+          return (
+            <button
+              type="button"
+              aria-pressed={currentSelected}
+              onClick={() => onSelect(browsePath)}
+              className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-semibold transition ${
+                currentSelected
+                  ? "bg-[var(--dir-selected-background)] text-[var(--dir-selected-foreground)] ring-1 ring-inset ring-[var(--dir-selected-border)]"
+                  : "text-emerald-400 hover:text-emerald-300"
+              }`}
+            >
+              {currentSelected && <Check size={12} aria-hidden="true" />}
+              {currentSelected ? "Selected" : "Use current"}
+            </button>
+          );
+        })()}
       </div>
 
       <div className="relative min-h-44 flex-1">
@@ -399,24 +409,27 @@ export default function RootDirectoryPicker({
           </div>
         )}
         {!loading && entries.map((entry) => {
-          const selected = selectedPath === entry.path;
+          const selected = Boolean(selectedPath.trim()) && comparablePath(selectedPath) === comparablePath(entry.path);
           return (
             <div
               key={entry.path}
-              className={`flex items-center gap-1 border-t border-neutral-800 px-2 py-1 first:border-0 ${selected ? "bg-emerald-950/40" : "hover:bg-neutral-900/70"}`}
+              data-selected={selected ? "true" : undefined}
+              className={`root-dir-entry flex items-center gap-1 border-t border-neutral-800 px-2 py-1 first:border-0 transition-colors ${selected ? "" : "hover:bg-neutral-900/70"}`}
             >
               <button
                 type="button"
+                aria-pressed={selected}
                 onClick={() => onSelect(entry.path)}
                 onDoubleClick={() => {
                   navigateBrowser(entry.path);
                   setCreatingFolder(false);
                 }}
                 title={entry.path}
-                className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1.5 text-left text-xs text-neutral-300"
+                className="root-dir-entry-button flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1.5 text-left text-xs text-neutral-300"
               >
-                <Folder size={14} className="shrink-0 text-emerald-500" aria-hidden="true" />
-                <span className="truncate">{entry.name}</span>
+                <Folder size={14} className="root-dir-entry-icon shrink-0 text-emerald-500" aria-hidden="true" />
+                <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                {selected && <Check size={14} className="root-dir-entry-icon shrink-0" aria-hidden="true" />}
               </button>
               {canOpenExplorer && (
                 <button
@@ -425,7 +438,9 @@ export default function RootDirectoryPicker({
                   disabled={openingPath !== null}
                   aria-label={`Open ${entry.name} in Explorer`}
                   title="Open in Windows Explorer"
-                  className="grid size-7 shrink-0 place-items-center rounded text-neutral-600 hover:bg-neutral-800 hover:text-neutral-200 disabled:opacity-40"
+                  className={`grid size-7 shrink-0 place-items-center rounded hover:bg-neutral-800 hover:text-neutral-200 disabled:opacity-40 ${
+                    selected ? "root-dir-entry-icon" : "text-neutral-600"
+                  }`}
                 >
                   {openingPath === entry.path ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : <FolderOpen size={13} aria-hidden="true" />}
                 </button>

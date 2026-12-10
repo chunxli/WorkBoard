@@ -1,14 +1,17 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as copilotProcess from "./copilot-process";
 import {
+  assertCopilotSessionNotInUse,
   copilotSessionExists,
   copilotSessionHasHistory,
   processIsAlive,
   readCopilotSessionSnapshot,
   readCompatibleCopilotSessionEvents,
   repairLegacyCopilotSessionEvents,
+  resetProcessIdentityCacheForTests,
   upgradeLegacyPermissionEvent,
   upgradeLegacySessionContent,
 } from "./copilot-session-compat";
@@ -16,6 +19,7 @@ import {
 const cleanupPaths: string[] = [];
 
 afterEach(async () => {
+  resetProcessIdentityCacheForTests();
   vi.restoreAllMocks();
   await Promise.all(
     cleanupPaths.splice(0).map((entry) => rm(entry, { recursive: true, force: true }))
@@ -191,5 +195,103 @@ describe("Copilot session compatibility", () => {
       repairLegacyCopilotSessionEvents(session.sessionId, session.baseDirectory)
     ).rejects.toThrow("still active");
     expect(await readFile(session.eventsPath, "utf8")).toContain('"previousMode":"manual"');
+  });
+
+  it("ignores stale locks whose PID was recycled to a process started after the lock file", async () => {
+    const session = await createSession('{"type":"session.start"}\n');
+    const lockPath = path.join(session.sessionDirectory, `inuse.${process.pid}.lock`);
+    await writeFile(lockPath, String(process.pid), "utf8");
+    // Lock file was created 10 minutes before this Node process started -> PID reuse.
+    const beforeCurrentProcess = new Date(Date.now() - Math.floor(process.uptime() * 1_000) - 10 * 60 * 1_000);
+    await utimes(lockPath, beforeCurrentProcess, beforeCurrentProcess);
+
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).resolves.toBeUndefined();
+  });
+
+  it("ignores stale locks from before the current OS boot even if process.kill returns EPERM", async () => {
+    const session = await createSession('{"type":"session.start"}\n');
+    const lockPath = path.join(session.sessionDirectory, "inuse.12345.lock");
+    await writeFile(lockPath, "12345", "utf8");
+    vi.spyOn(os, "uptime").mockReturnValue(120);
+    const beforeBoot = new Date(Date.now() - 10 * 60 * 1_000);
+    await utimes(lockPath, beforeBoot, beforeBoot);
+    vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+    });
+
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).resolves.toBeUndefined();
+  });
+
+  it("ignores stale locks held by an unrelated non-Copilot process such as VS Code or copilotapp", async () => {
+    const session = await createSession('{"type":"session.start"}\n');
+    const lockPath = path.join(session.sessionDirectory, "inuse.29416.lock");
+    await writeFile(lockPath, "29416", "utf8");
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    vi.spyOn(copilotProcess, "readLiveProcessIdentity").mockResolvedValueOnce({
+      pid: 29416,
+      name: "Code",
+      startTimeMs: Date.now() - 60_000,
+    });
+
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).resolves.toBeUndefined();
+
+    resetProcessIdentityCacheForTests();
+    vi.spyOn(copilotProcess, "readLiveProcessIdentity").mockResolvedValueOnce({
+      pid: 29416,
+      name: "copilotapp.exe",
+      startTimeMs: Date.now() - 60_000,
+    });
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).resolves.toBeUndefined();
+  });
+
+  it("fails closed when OS process inspection throws for a live post-boot lock", async () => {
+    const session = await createSession('{"type":"session.start"}\n');
+    await writeFile(path.join(session.sessionDirectory, "inuse.29416.lock"), "29416", "utf8");
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    vi.spyOn(copilotProcess, "readLiveProcessIdentity").mockRejectedValueOnce(new Error("PowerShell timed out"));
+
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).rejects.toThrow("still active");
+  });
+
+  it("still detects an active lock when an earlier lock file in the same directory is stale", async () => {
+    const session = await createSession('{"type":"session.start"}\n');
+    const staleLock = path.join(session.sessionDirectory, "inuse.29416.lock");
+    const activeLock = path.join(session.sessionDirectory, `inuse.${process.pid}.lock`);
+    await writeFile(staleLock, "29416", "utf8");
+    await writeFile(activeLock, String(process.pid), "utf8");
+    vi.spyOn(process, "kill").mockImplementation(() => true);
+    vi.spyOn(copilotProcess, "readLiveProcessIdentity").mockImplementation(async (pid) =>
+      pid === 29416
+        ? { pid, name: "Code", startTimeMs: Date.now() + 60_000 }
+        : { pid, name: "copilot.exe", startTimeMs: Date.now() - 60_000 },
+    );
+
+    await expect(
+      assertCopilotSessionNotInUse(session.sessionId, session.baseDirectory)
+    ).rejects.toThrow(`process ${process.pid}`);
+  });
+
+  it("classifies Copilot lock holder names and parses POSIX ps elapsed times", () => {
+    expect(copilotProcess.isPotentialCopilotLockHolderName("copilot.exe")).toBe(true);
+    expect(copilotProcess.isPotentialCopilotLockHolderName("copilot-runtime")).toBe(true);
+    expect(copilotProcess.isPotentialCopilotLockHolderName("node.exe")).toBe(true);
+    expect(copilotProcess.isPotentialCopilotLockHolderName("Code.exe")).toBe(false);
+    expect(copilotProcess.isPotentialCopilotLockHolderName("copilotapp.exe")).toBe(false);
+    expect(copilotProcess.isPotentialCopilotLockHolderName("msedge")).toBe(false);
+
+    expect(copilotProcess.parsePosixPsElapsedMs("05:12")).toBe(312_000);
+    expect(copilotProcess.parsePosixPsElapsedMs("02:05:12")).toBe(7_512_000);
+    expect(copilotProcess.parsePosixPsElapsedMs("1-02:05:12")).toBe(93_912_000);
+    expect(copilotProcess.parsePosixPsElapsedMs("invalid")).toBeNull();
   });
 });

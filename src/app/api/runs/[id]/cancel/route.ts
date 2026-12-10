@@ -11,6 +11,7 @@ import { isTerminalRunTrigger } from "@/lib/terminal-run";
 import { CopilotProcessStopError } from "@/lib/copilot-process";
 import { CaseIqIntegrationError } from "@/lib/caseiq-errors";
 import { requestInterruptedCaseIqCancellation } from "@/lib/caseiq-run-lifecycle";
+import { reconcileInterruptedCaseIqRunNow } from "@/lib/run-recovery";
 import { isCaseIqWebRun } from "@/lib/runtime-provider";
 
 export async function POST(
@@ -90,6 +91,8 @@ async function cancelRunningRun(run: NonNullable<Awaited<ReturnType<typeof prism
         console.error("[CaseIQ] Interrupted Run cancellation could not be requested.", run.id, error instanceof Error ? error.name : error);
         throw new CaseIqIntegrationError("CaseIQ cancellation could not be requested. The Work remains reserved; inspect the original host and private Run diagnostics.", 409);
       }
+      // Immediately reconcile in case the interrupted wrapper/native processes have already exited.
+      void reconcileInterruptedCaseIqRunNow(run).catch(() => {});
     }
     // The Run coordinator still owns the final status and artifacts.
     return NextResponse.json({ ok: true, pending: true }, { status: 202 });

@@ -14,6 +14,7 @@ import {
   type RunPermissionMode,
   type RunOutputFormat,
 } from "@/lib/copilot-runner";
+import { acquireActiveRunKeepAwake } from "@/lib/keep-awake";
 import { redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { adaptContextTierForModel, adaptReasoningEffortForModel } from "@/lib/copilot-model-catalog";
 import { getCachedCopilotModelCatalog } from "@/lib/copilot-models";
@@ -101,6 +102,7 @@ export async function executeRun(runId: string): Promise<void> {
   let repoPath = run.executionPath ?? getRepoWorkdirPath(task.repo);
   let beforeTree: string | null = null;
 
+  const releaseKeepAwake = acquireActiveRunKeepAwake();
   try {
     const startedAt = new Date();
     const claimed = await prisma.run.updateMany({
@@ -255,6 +257,8 @@ export async function executeRun(runId: string): Promise<void> {
       cancelled ? "Run was cancelled." : null,
       cancelled ? null : err instanceof Error ? err.message : String(err)
     );
+  } finally {
+    releaseKeepAwake();
   }
 }
 

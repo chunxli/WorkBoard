@@ -30,7 +30,10 @@ interface ElementProps {
   value?: string;
   disabled?: boolean;
   role?: string;
+  title?: string;
   "aria-label"?: string;
+  "aria-pressed"?: boolean;
+  "data-selected"?: string;
   onChange?: (event: { target: { value: string } }) => void;
   onClick?: () => void | Promise<void>;
 }
@@ -294,5 +297,27 @@ describe("remembered common root directory", () => {
       expect.objectContaining({ cache: "no-store" }),
     );
     expect(text(tree)).toContain("CRecords");
+  });
+
+  it("marks the matching folder row as selected with case-insensitive Windows path comparison", async () => {
+    await mount();
+    fetchMock.mockResolvedValue(Response.json({
+      current: "C:\\cases",
+      parent: "C:\\",
+      entries: [
+        { name: "2612070030002808_Wei", path: "C:\\cases\\2612070030002808_Wei" },
+        { name: "2612090040001730_Yingshu", path: "C:\\cases\\2612090040001730_Yingshu" },
+      ],
+    }));
+    const cleanup = hooks.effects[1]();
+    if (cleanup) cleanups.push(cleanup);
+    await vi.advanceTimersByTimeAsync(0);
+    render("user-a", roots, "c:\\CASES\\2612090040001730_yingshu\\");
+
+    const selectedRow = find(tree, (child) => child.props["data-selected"] === "true");
+    expect(selectedRow).not.toBeNull();
+    expect(text(selectedRow)).toContain("2612090040001730_Yingshu");
+    const selectedButton = find(selectedRow, (child) => child.props["aria-pressed"] === true);
+    expect(selectedButton?.props.title).toBe("C:\\cases\\2612090040001730_Yingshu");
   });
 });

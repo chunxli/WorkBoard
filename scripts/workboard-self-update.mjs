@@ -12,6 +12,7 @@ import {
   readOptionalText,
   writePrivateFile,
 } from "./autostart.mjs";
+import { countActiveRunsInDatabase } from "./active-runs-guard.mjs";
 import { runBackground } from "./codeboard-background.mjs";
 import { resolveNextDistDir } from "./next-output.mjs";
 import { hasPreparedRelease } from "./release-backup.mjs";
@@ -304,6 +305,14 @@ export async function runSelfUpdate({ updateId, root: explicitRoot } = {}) {
     const behind = Number(behindRaw ?? 0);
     if (ahead > 0 && behind > 0) {
       throw new Error("Local main branch has diverged from origin/main. Reconcile manually via Git.");
+    }
+
+    const runtimeEnv = loadRuntimeEnvironment(root, process.env);
+    const activeRunsBeforePull = countActiveRunsInDatabase(root, runtimeEnv);
+    if (activeRunsBeforePull > 0) {
+      throw new Error(
+        `Cannot apply update while ${activeRunsBeforePull} active or queued Run${activeRunsBeforePull === 1 ? "" : "s"} ${activeRunsBeforePull === 1 ? "is" : "are"} in progress. Wait for them to finish and retry.`,
+      );
     }
 
     if (behind > 0) {

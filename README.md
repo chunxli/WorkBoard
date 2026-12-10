@@ -383,7 +383,7 @@ This uses the supported [`CopilotClientOptions.entra` contract in SDK 1.0.27](ht
 
 Scheduled tasks are driven entirely by the Node.js server process (`instrumentation.ts` → `node-cron`), not by the browser — a task will still fire on schedule even if no browser tab is open. What _does_ matter is keeping the server process itself alive continuously:
 
-- Don't let the machine sleep/hibernate while relying on schedules (suspends all timers). While the server is running, Work Board automatically prevents idle system sleep on Windows (via `SetThreadExecutionState`) and macOS (via `caffeinate`); the display may still turn off normally. Set `CODEBOARD_PREVENT_SLEEP=false` to disable this. On Linux, configure sleep inhibition at the OS/service level.
+- Don't let the machine sleep/hibernate while relying on schedules (suspends all timers). While the server is running, Work Board automatically manages idle-sleep prevention on Windows (via Win32 `PowerCreateRequest` / `SetThreadExecutionState`) and macOS (via `caffeinate`). On Windows Modern Standby (S0) devices, display + execution keep-awake is automatically elevated only while one or more Runs are actively executing (with an automatic `<= 15%` low-battery release on DC power) and cleared as soon as all Runs finish so the display and system can sleep normally while idle; configure `CODEBOARD_KEEP_DISPLAY_AWAKE_DURING_RUNS` (`true` | `ac-only` | `false`) or set `CODEBOARD_PREVENT_SLEEP=false` to disable sleep prevention entirely. On Linux, configure sleep inhibition at the OS/service level.
 - Use the background commands for terminal-independent operation and default current-user login startup. This is not a crash-restart supervisor or a system service: it does not start before login (except existing Linux linger behavior), and explicit background stop removes login registration.
 - There's currently no "catch up on missed runs" — if the process was down when a scheduled time passed, that run is simply skipped.
 
@@ -414,6 +414,7 @@ npm run background:restart
 | `AUTH_URL`                        | Browser-reachable deployment root (e.g. `http://localhost:3100`), used for OAuth callbacks and native notification links; notification targets use its HTTP(S) origin. |
 | `AUTH_TRUST_HOST`                 | Set to `true` when running behind a reverse proxy or on a non-standard host/port              |
 | `CODEBOARD_PREVENT_SLEEP`         | Set to `false` to disable automatic Windows/macOS idle-sleep prevention                       |
+| `CODEBOARD_KEEP_DISPLAY_AWAKE_DURING_RUNS` | Windows Modern Standby display-awake policy during active Runs: `true` (default, auto-releases at ≤15% battery), `ac-only`, or `false` |
 | `WORKBOARD_AUTOSTART`             | Default `true`; register current-user login startup on successful background start/restart. Explicit background stop removes registration; `false` permits manual startup without login registration. |
 | `WORKBOARD_SHOW_SKILL_COMPARISON`  | Default `false`; set to `true` and restart to show the Skill comparison creation UI on non-archived Works. Hides only the builder and its initial Skill scan, not results or APIs. |
 | `WORKBOARD_ENABLE_LOCAL_TERMINAL` | Allow a trusted non-localhost request to open Windows Terminal on the server; default `false` |

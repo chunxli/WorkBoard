@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { APP_UPDATE_IN_PROGRESS_RUN_ERROR, isAppUpdateInProgress } from "@/lib/app-update";
 import { getSessionUserId } from "@/lib/session";
 import { localTerminalAvailable } from "@/lib/local-terminal-policy";
 import { CaseIqIntegrationError } from "@/lib/caseiq-errors";
@@ -11,6 +12,9 @@ import { pairedWorkRequest } from "@/lib/work-session-pair";
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const userId = await getSessionUserId();
   if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  if (isAppUpdateInProgress()) {
+    return NextResponse.json({ error: APP_UPDATE_IN_PROGRESS_RUN_ERROR }, { status: 409 });
+  }
   const host = request.headers.get("host") ?? request.nextUrl.host;
   const origin = request.headers.get("origin");
   if (

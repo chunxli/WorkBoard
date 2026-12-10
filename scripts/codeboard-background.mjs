@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { nextHostnameArgs, resolveRuntimeAuthMode } from "./auth-mode.mjs";
+import { countActiveRunsInDatabase } from "./active-runs-guard.mjs";
 import { protectRuntimeTraces } from "./protect-runtime-traces.mjs";
 import { resolveNextDistDir } from "./next-output.mjs";
 import {
@@ -207,6 +208,31 @@ export async function runBackground(action, options = {}) {
       output.log(`Login autostart: ${registration.enabled ? "enabled" : "disabled"}.`);
     } catch (error) {
       throw new Error(`Work Board is running (PID ${pid}), but autostart reconciliation failed: ${error.message} Retry npm run autostart:sync.`);
+    }
+  }
+
+  function assertNoActiveRunsBeforeStop(requestedAction) {
+    if (options.force) return;
+    let state;
+    let current;
+    try {
+      state = readPid();
+      if (!state) return;
+      current = identity(state);
+    } catch (error) {
+      // Allow explicit `stop` to unregister autostart before stopProcess reports an unsafe/foreign PID.
+      if (requestedAction === "stop") return;
+      throw error;
+    }
+    if (!current) return;
+    const environment = loadRuntimeEnvironment(root, inherited);
+    const activeRuns = typeof options.activeRunCount === "function"
+      ? options.activeRunCount()
+      : countActiveRunsInDatabase(root, environment);
+    if (activeRuns > 0) {
+      throw new Error(
+        `Refusing to ${requestedAction} Work Board while ${activeRuns} active or queued Run${activeRuns === 1 ? "" : "s"} ${activeRuns === 1 ? "is" : "are"} in progress. Wait for them to finish, or pass --force to interrupt them.`,
+      );
     }
   }
 
@@ -534,10 +560,11 @@ export async function runBackground(action, options = {}) {
   if (action === "status") return withLifecycleLock(root, status);
   if (action === "logs") return logs();
   if (!["start", "restart", "stop", "login"].includes(action)) {
-    throw new Error("Usage: node scripts/codeboard-background.mjs <start|stop|restart|status|logs> [--skip-build]");
+    throw new Error("Usage: node scripts/codeboard-background.mjs <start|stop|restart|status|logs> [--skip-build] [--force]");
   }
   const result = await withLifecycleLock(root, async (assertOwner) => {
     if (action === "stop") {
+      assertNoActiveRunsBeforeStop("stop");
       const failures = [];
       try {
         manager.remove();
@@ -554,6 +581,7 @@ export async function runBackground(action, options = {}) {
       return null;
     }
     if (action === "restart") {
+      assertNoActiveRunsBeforeStop("restart");
       options.onPhase?.("stopping");
       await stopProcess(assertOwner);
       if (typeof options.afterStop === "function") {
@@ -585,6 +613,7 @@ export async function runBackground(action, options = {}) {
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   runBackground(process.argv[2]?.toLowerCase(), {
     skipBuild: process.argv.includes("--skip-build"),
+    force: process.argv.includes("--force"),
     generation: process.argv[2] === "login" ? process.argv[3] : undefined,
   }).catch((error) => {
     console.error(`[Work Board] ${error.message}`);

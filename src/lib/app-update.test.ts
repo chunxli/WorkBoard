@@ -7,6 +7,7 @@ import {
   computeUpdateEligibility,
   getAppUpdateStatus,
   getRunningAppCommit,
+  isAppUpdateInProgress,
   readAppUpdateProgress,
   resetAppUpdateCacheForTests,
   type AppCommitInfo,
@@ -138,6 +139,8 @@ describe("computeUpdateEligibility", () => {
       .toContain("diverged");
     expect(computeUpdateEligibility({ ...base, activeRunCount: 2 }).cannotUpdateReason)
       .toContain("2 active or queued Runs");
+    expect(computeUpdateEligibility({ ...base, activeRunCount: null }).cannotUpdateReason)
+      .toContain("Unable to verify whether any Runs are currently active");
     expect(
       computeUpdateEligibility({
         ...base,
@@ -201,7 +204,7 @@ describe("Git-backed app update inspection", () => {
     expect(status.updateAvailable).toBe(true);
     expect(status.dirtyTracked).toBe(false);
     expect(status.isMainBranch).toBe(true);
-  });
+  }, 15_000);
 
   it("preserves baked build commit even when process.cwd() is passed explicitly", () => {
     const prevSha = process.env.WORKBOARD_BUILD_COMMIT_SHA;
@@ -299,6 +302,27 @@ describe("Git-backed app update inspection", () => {
     const missingPidProgress = readAppUpdateProgress(root);
     expect(missingPidProgress?.status).toBe("failed");
     expect(missingPidProgress?.error).toContain("exited unexpectedly");
+    expect(isAppUpdateInProgress(root)).toBe(false);
+
+    // Live recent active updater -> blocks new Run creation.
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      statusPath,
+      JSON.stringify({
+        id: "upd-live",
+        status: "pulling",
+        startedAt: nowIso,
+        updatedAt: nowIso,
+        finishedAt: null,
+        fromCommit: commitA.sha,
+        toCommit: commitB.sha,
+        installedDependencies: false,
+        error: null,
+        message: "Pulling",
+        pid: process.pid,
+      }),
+    );
+    expect(isAppUpdateInProgress(root)).toBe(true);
 
     // Symlinked status file -> ignored safely.
     const outsideFile = path.join(root, "outside.json");

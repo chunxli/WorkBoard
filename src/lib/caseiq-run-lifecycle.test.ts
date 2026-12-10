@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,10 @@ import {
 } from "./caseiq-run-lifecycle";
 
 const probe = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/copilot-process", () => ({ windowsProcessMatchesStartTime: probe }));
+vi.mock("@/lib/copilot-process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./copilot-process")>(),
+  windowsProcessMatchesStartTime: probe,
+}));
 
 let root: string;
 let directory: string;
@@ -208,5 +211,260 @@ describe("interrupted CaseIQ exit evidence", () => {
     await expect(inspectInterruptedCaseIqRun(run)).rejects.toThrow("does not match this attempt");
     await rm(directory, { recursive: true });
     expect(await inspectInterruptedCaseIqRun(run)).toMatchObject({ stopped: false });
+  });
+
+  it("recovers a force-killed CaseIQ attempt when wrapper, spawned native PID, and session lock are all dead", async () => {
+    await accepted();
+    const sessionHome = path.join(root, "private", "native", run.copilotSessionId, "session-home");
+    const sessionStateDir = path.join(sessionHome, "session-state", run.copilotSessionId);
+    await mkdir(sessionStateDir, { recursive: true });
+    // Stale lock for the dead native PID (non-existent PID 9999999).
+    await writeFile(path.join(sessionStateDir, "inuse.9999999.lock"), "9999999");
+
+    const preparedFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      kind: "prepared",
+      binding: {
+        home: sessionHome,
+        launchId: randomUUID(),
+        caseNumber: null,
+        workingDirectory: run.executionPath,
+        sessionId: run.copilotSessionId,
+        resume: false,
+        nativeVersion: "1.0.122",
+        launcherSha256: "a".repeat(64),
+        pluginDirectories: [path.join(root, "plugin")],
+        additionalMcpConfigs: [],
+        instructionDirectories: [],
+        allowTools: [],
+        model: "gpt-6.2-sol",
+        modelSource: "caller",
+        argumentsHash: "c".repeat(64),
+        preparedHash: "b".repeat(64),
+      },
+    };
+    const spawnFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 2,
+      timestamp: new Date().toISOString(),
+      kind: "native-spawn",
+      pid: 9999999,
+    };
+    // Include an incomplete truncated line at the tail to simulate hard-kill mid-write.
+    await writeFile(
+      path.join(directory, "journal.jsonl"),
+      `${JSON.stringify(preparedFrame)}\n${JSON.stringify(spawnFrame)}\n{"truncated":`,
+    );
+
+    // Wrapper still alive -> stays reserved.
+    probe.mockResolvedValueOnce(true);
+    expect(await inspectInterruptedCaseIqRun(run)).toMatchObject({ stopped: false });
+
+    // Wrapper dead + native PID dead + no active lock -> recovers cleanly as FAILED (not stuck forever).
+    probe.mockResolvedValueOnce(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: false,
+      timedOut: false,
+      completedRequests: [],
+    });
+
+    // If user requested cancellation on the force-killed attempt, settles as CANCELLED.
+    await requestInterruptedCaseIqCancellation(run);
+    probe.mockResolvedValueOnce(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: true,
+      timedOut: false,
+      completedRequests: [],
+    });
+  });
+
+  it("stays reserved when the wrapper died but the spawned native Copilot process is still alive", async () => {
+    await accepted();
+    const sessionHome = path.join(root, "private", "native", run.copilotSessionId, "session-home");
+    const sessionStateDir = path.join(sessionHome, "session-state", run.copilotSessionId);
+    await mkdir(sessionStateDir, { recursive: true });
+    await writeFile(path.join(sessionStateDir, `inuse.${process.pid}.lock`), String(process.pid));
+
+    const preparedFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      kind: "prepared",
+      binding: {
+        home: sessionHome,
+        launchId: randomUUID(),
+        caseNumber: null,
+        workingDirectory: run.executionPath,
+        sessionId: run.copilotSessionId,
+        resume: false,
+        nativeVersion: "1.0.122",
+        launcherSha256: "a".repeat(64),
+        pluginDirectories: [path.join(root, "plugin")],
+        additionalMcpConfigs: [],
+        instructionDirectories: [],
+        allowTools: [],
+        model: "gpt-6.2-sol",
+        modelSource: "caller",
+        argumentsHash: "c".repeat(64),
+        preparedHash: "b".repeat(64),
+      },
+    };
+    const spawnFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 2,
+      timestamp: new Date().toISOString(),
+      kind: "native-spawn",
+      pid: process.pid,
+    };
+    await writeFile(
+      path.join(directory, "journal.jsonl"),
+      `${JSON.stringify(preparedFrame)}\n${JSON.stringify(spawnFrame)}\n`,
+    );
+
+    probe.mockResolvedValue(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toMatchObject({ stopped: false });
+  });
+
+  it("recovers a wrapper killed before reaching native invocation", async () => {
+    await json("prompt-wrapper.json", { ...bridgeCorrelation(request), pid: 1234, startTime: "134071000001234567" });
+    probe.mockResolvedValueOnce(true);
+    expect(await inspectInterruptedCaseIqRun(run)).toMatchObject({ stopped: false });
+    probe.mockResolvedValueOnce(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: false,
+      timedOut: false,
+      completedRequests: [],
+    });
+  });
+
+  it("recovers a wrapper killed after invocation.json before accept.json or journal.jsonl", async () => {
+    await json("prompt-wrapper.json", { ...bridgeCorrelation(request), pid: 1234, startTime: "134071000001234567" });
+    await json("invocation.json", {
+      requestFile: path.join(directory, "request.json"),
+      nativeArguments: ["-p", "test"],
+      home: path.join(root, "home"),
+      launchId: randomUUID(),
+      caseNumber: null,
+      workingDirectory: run.executionPath,
+      instructionDirectories: [],
+      observedVersion: "1.0.122",
+    });
+    probe.mockResolvedValueOnce(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: false,
+      timedOut: false,
+      completedRequests: [],
+    });
+    expect(JSON.parse(await readFile(path.join(directory, "cancel.json"), "utf8"))).toMatchObject({
+      action: "cancel",
+      reason: "shutdown",
+    });
+  });
+
+  it("fences and recovers a wrapper killed after prepared journal frame before native-spawn", async () => {
+    await accepted();
+    const sessionHome = path.join(root, "private", "native", run.copilotSessionId, "session-home");
+    const preparedFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      kind: "prepared",
+      binding: {
+        home: sessionHome,
+        launchId: randomUUID(),
+        caseNumber: null,
+        workingDirectory: run.executionPath,
+        sessionId: run.copilotSessionId,
+        resume: false,
+        nativeVersion: "1.0.122",
+        launcherSha256: "a".repeat(64),
+        pluginDirectories: [path.join(root, "plugin")],
+        additionalMcpConfigs: [],
+        instructionDirectories: [],
+        allowTools: [],
+        model: "gpt-6.2-sol",
+        modelSource: "caller",
+        argumentsHash: "c".repeat(64),
+        preparedHash: "b".repeat(64),
+      },
+    };
+    await writeFile(path.join(directory, "journal.jsonl"), `${JSON.stringify(preparedFrame)}\n`);
+
+    // First check fences via cancel.json and waits for the 5s grace window.
+    probe.mockResolvedValue(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toMatchObject({ stopped: false });
+    const cancelFile = path.join(directory, "cancel.json");
+    expect(JSON.parse(await readFile(cancelFile, "utf8"))).toMatchObject({ reason: "shutdown" });
+
+    // Once the fence has aged past the delegate's WAM probe budget without native-spawn, recovers cleanly.
+    const aged = new Date(Date.now() - 10_000);
+    await utimes(cancelFile, aged, aged);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: false,
+      timedOut: false,
+      completedRequests: [],
+    });
+  });
+
+  it("recovers when journal.jsonl recorded native-result with pid:null without launcher-result.json", async () => {
+    await accepted();
+    const sessionHome = path.join(root, "private", "native", run.copilotSessionId, "session-home");
+    const preparedFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 1,
+      timestamp: new Date().toISOString(),
+      kind: "prepared",
+      binding: {
+        home: sessionHome,
+        launchId: randomUUID(),
+        caseNumber: null,
+        workingDirectory: run.executionPath,
+        sessionId: run.copilotSessionId,
+        resume: false,
+        nativeVersion: "1.0.122",
+        launcherSha256: "a".repeat(64),
+        pluginDirectories: [path.join(root, "plugin")],
+        additionalMcpConfigs: [],
+        instructionDirectories: [],
+        allowTools: [],
+        model: "gpt-6.2-sol",
+        modelSource: "caller",
+        argumentsHash: "c".repeat(64),
+        preparedHash: "b".repeat(64),
+      },
+    };
+    const nativeResultFrame = {
+      ...bridgeCorrelation(request),
+      sequence: 2,
+      timestamp: new Date().toISOString(),
+      kind: "native-result",
+      pid: null,
+      exitCode: null,
+      signal: null,
+      cancelled: true,
+      timedOut: false,
+      forced: false,
+      error: null,
+    };
+    await writeFile(
+      path.join(directory, "journal.jsonl"),
+      `${JSON.stringify(preparedFrame)}\n${JSON.stringify(nativeResultFrame)}\n`,
+    );
+    await requestCaseIqBridgeCancellation(directory, request, "user");
+
+    probe.mockResolvedValue(false);
+    expect(await inspectInterruptedCaseIqRun(run)).toEqual({
+      stopped: true,
+      cancelled: true,
+      timedOut: false,
+      completedRequests: [],
+    });
   });
 });

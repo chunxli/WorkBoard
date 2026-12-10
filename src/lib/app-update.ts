@@ -5,6 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import { buildMinimalGitEnvironment, resolveGitExecutable } from "@/lib/git-env";
 import { processIsAlive } from "@/lib/copilot-session-compat";
+import { TERMINAL_RUN_TRIGGERS } from "@/lib/terminal-run";
 import { prisma } from "@/lib/prisma";
 
 export interface AppCommitInfo {
@@ -260,6 +261,17 @@ export function readAppUpdateProgress(root = process.cwd()): AppUpdateProgress |
   return progress;
 }
 
+export const APP_UPDATE_IN_PROGRESS_RUN_ERROR =
+  "Work Board is currently updating and restarting. Wait for the update to finish before starting a Run.";
+
+export function isAppUpdateInProgress(root = process.cwd()): boolean {
+  if (isDefaultAppRoot(root) && globalForAppUpdate.workboardUpdateTriggerInFlight) {
+    return true;
+  }
+  const progress = readAppUpdateProgress(root);
+  return Boolean(progress && ACTIVE_UPDATE_STATES.has(progress.status));
+}
+
 export function isManagedBackgroundRunning(root = process.cwd()): boolean {
   const pidFile = path.join(/* turbopackIgnore: true */ root, "data", "codeboard.pid.json");
   const raw = readBoundedRegularJson(pidFile);
@@ -343,7 +355,7 @@ export interface ComputeUpdateEligibilityInput {
   behindCount: number;
   aheadCount: number;
   managedBackgroundRunning: boolean;
-  activeRunCount: number;
+  activeRunCount: number | null;
   updateProgress: AppUpdateProgress | null;
 }
 
@@ -418,6 +430,16 @@ export function computeUpdateEligibility(input: ComputeUpdateEligibilityInput): 
         "Local main branch has diverged from origin/main. Reconcile manually via Git before updating.",
     };
   }
+  if (input.activeRunCount === null) {
+    return {
+      isMainBranch,
+      restartRequired,
+      updateAvailable,
+      canOneClickUpdate: false,
+      cannotUpdateReason:
+        "Unable to verify whether any Runs are currently active. Retry before updating.",
+    };
+  }
   if (input.activeRunCount > 0) {
     return {
       isMainBranch,
@@ -457,7 +479,12 @@ export async function getAppUpdateStatus(options: {
     runGitAsync(root, ["rev-list", "--left-right", "--count", "HEAD...refs/remotes/origin/main"], 5_000),
     options.activeRunCountOverride !== undefined
       ? Promise.resolve(options.activeRunCountOverride)
-      : prisma.run.count({ where: { status: { in: ["PENDING", "RUNNING"] } } }).catch(() => 0),
+      : prisma.run.count({
+          where: {
+            status: { in: ["PENDING", "RUNNING"] },
+            trigger: { notIn: [...TERMINAL_RUN_TRIGGERS] },
+          },
+        }).catch(() => null),
   ]);
 
   const branch = branchRes.ok ? branchRes.stdout.trim() || null : null;
@@ -500,7 +527,7 @@ export async function getAppUpdateStatus(options: {
     canOneClickUpdate: eligibility.canOneClickUpdate,
     cannotUpdateReason: eligibility.cannotUpdateReason,
     managedBackgroundRunning,
-    activeRunCount,
+    activeRunCount: activeRunCount ?? 0,
     checkedAt: remoteCheck.checkedAt,
     checkError: remoteCheck.checkError,
     updateProgress,
