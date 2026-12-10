@@ -721,78 +721,86 @@ export default function WorkBoard({
 
         <div className="grid gap-6 p-4 sm:p-5 lg:grid-cols-[minmax(0,0.82fr)_minmax(0,1.35fr)]">
           <fieldset disabled={copyingFolder} className="flex min-h-0 min-w-0 flex-col gap-4 border-0 p-0">
-            <label className="flex items-center gap-2 text-xs font-bold uppercase text-neutral-400" htmlFor="work-directory">
-              <FolderOpen size={14} aria-hidden="true" />
-              Directory
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="work-directory"
-                value={directoryPath}
-                onChange={(event) => updateDirectoryPath(event.target.value)}
-                placeholder="C:\\work\\my-task"
-                required
-                className="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-950/80 px-3 py-2.5 font-mono text-xs text-neutral-200 shadow-inner shadow-black/20 placeholder:font-sans placeholder:text-sm focus:border-emerald-700"
-              />
-              <button
-                type="button"
-                onClick={() => setBrowsingDirectory(true)}
-                className="flex items-center gap-2 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm font-medium text-neutral-200 hover:border-neutral-600 hover:bg-neutral-700"
-              >
-                <Folder size={15} aria-hidden="true" />
-                Browse
-              </button>
-            </div>
             <RootDirectoryPicker
               userId={userId}
               initialRoots={shortcuts}
               selectedPath={directoryPath}
               browseTarget={browseTarget}
               canOpenExplorer={canOpenExplorer}
+              onBrowse={() => setBrowsingDirectory(true)}
               onSelect={selectDirectoryPath}
             />
-            <div className="grid grid-cols-3 rounded-md border border-neutral-800 bg-neutral-950 p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setInitialization("USE_PATH")}
-                className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 ${
-                  initialization === "USE_PATH" && !copyingFolder
-                    ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
-                    : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
-                }`}
-              >
-                <Folder size={13} className="hidden sm:block" aria-hidden="true" />
-                Use path
-              </button>
-              <button
-                type="button"
-                onClick={requestFolderCopy}
-                disabled={!directoryPath.trim() || submitting !== null}
-                className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 disabled:cursor-not-allowed disabled:opacity-40 ${
-                  copyingFolder
-                    ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
-                    : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
-                }`}
-              >
-                {copyingFolder ? (
-                  <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs font-bold uppercase text-neutral-400" htmlFor="work-directory">
+                  <FolderOpen size={14} aria-hidden="true" />
+                  Selected work directory
+                </label>
+                {directoryPath.trim() ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[var(--dir-selected-background)] px-2 py-0.5 text-[11px] font-semibold text-[var(--dir-selected-foreground)] ring-1 ring-inset ring-[var(--dir-selected-border)]">
+                    <Check size={11} aria-hidden="true" />
+                    Selected
+                  </span>
                 ) : (
-                  <Copy size={13} className="hidden sm:block" aria-hidden="true" />
+                  <span className="text-[11px] text-neutral-500">Pick a folder above or paste path</span>
                 )}
-                {copyingFolder ? "Copying..." : "Copy folder"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setInitialization("COPY_REPO")}
-                className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 ${
-                  initialization === "COPY_REPO"
-                    ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
-                    : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
+              </div>
+              <input
+                id="work-directory"
+                value={directoryPath}
+                onChange={(event) => updateDirectoryPath(event.target.value)}
+                placeholder="C:\work\my-task"
+                required
+                className={`w-full min-w-0 rounded-md border bg-neutral-950/80 px-3 py-2 font-mono text-xs text-neutral-200 shadow-inner shadow-black/20 placeholder:font-sans placeholder:text-sm focus:border-emerald-700 ${
+                  directoryPath.trim() ? "border-emerald-600/70" : "border-neutral-700"
                 }`}
-              >
-                <Boxes size={13} className="hidden sm:block" aria-hidden="true" />
-                Copy resource
-              </button>
+              />
+              <div className="grid grid-cols-3 rounded-md border border-neutral-800 bg-neutral-950 p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setInitialization("USE_PATH")}
+                  title="Run directly inside the selected Work directory"
+                  className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 ${
+                    initialization === "USE_PATH" && !copyingFolder
+                      ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
+                      : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
+                  }`}
+                >
+                  <Folder size={13} className="hidden sm:block" aria-hidden="true" />
+                  Use path
+                </button>
+                <button
+                  type="button"
+                  onClick={requestFolderCopy}
+                  disabled={!directoryPath.trim() || submitting !== null}
+                  title="Copy the selected folder to a new numbered sibling folder before running"
+                  className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 disabled:cursor-not-allowed disabled:opacity-40 ${
+                    copyingFolder
+                      ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
+                      : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
+                  }`}
+                >
+                  {copyingFolder ? (
+                    <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Copy size={13} className="hidden sm:block" aria-hidden="true" />
+                  )}
+                  {copyingFolder ? "Copying..." : "Copy folder"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInitialization("COPY_REPO")}
+                  title="Copy a configured Resource into the selected Work directory"
+                  className={`flex min-w-0 items-center justify-center gap-1.5 rounded px-2 py-2 ${
+                    initialization === "COPY_REPO"
+                      ? "bg-neutral-800 text-emerald-300 shadow-sm shadow-black/30"
+                      : "text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200"
+                  }`}
+                >
+                  <Boxes size={13} className="hidden sm:block" aria-hidden="true" />
+                  Copy resource
+                </button>
+              </div>
             </div>
             {copiedFolderPath && (
               <div className="flex items-center gap-3 rounded-md border border-emerald-800 bg-emerald-950/35 px-3 py-2.5">

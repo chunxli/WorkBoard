@@ -76,6 +76,24 @@ describe("session conversation toolbar", () => {
     expect(markup).toContain('aria-label="Copilot CLI conversation"');
   });
 
+  it("places the paired Session focus tabs in the top Work toolbar and omits the redundant navigation row", () => {
+    const markup = pairedMarkup(true);
+    const headerMatch = markup.match(/<header\b[^>]*class="[^"]*work-detail-unified-toolbar[^"]*"[^>]*>([\s\S]*?)<\/header>/);
+    expect(headerMatch).not.toBeNull();
+    const headerHtml = headerMatch?.[1] ?? "";
+    expect(headerHtml).toContain('role="tablist" aria-label="Session focus"');
+    expect(headerHtml).toContain("work-paired-tabs-toolbar");
+    expect(headerHtml).toContain(">Both<");
+    expect(headerHtml).toContain(">Copilot CLI<");
+    expect(headerHtml).toContain(">CaseIQ<");
+    expect(markup).not.toContain('class="work-paired-navigation"');
+    const panelId = headerHtml.match(/role="tab"[^>]*aria-controls="([^"]+)"/)?.[1];
+    expect(panelId).toBeTruthy();
+    const activeTabId = headerHtml.match(/id="([^"]+)"[^>]*role="tab"[^>]*aria-selected="true"/)?.[1];
+    expect(activeTabId).toBeTruthy();
+    expect(markup).toContain(`id="${panelId}" role="tabpanel" aria-labelledby="${activeTabId}"`);
+  });
+
   it("only exposes exact paired results shortcuts when a Work files pane is wired", () => {
     const markup = pairedMarkup(true);
     const filesId = markup.match(/<aside id="([^"]*)" aria-label="Work files"/)?.[1];

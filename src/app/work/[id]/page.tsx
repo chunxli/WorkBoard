@@ -363,11 +363,11 @@ export default async function WorkDetailPage({
         historySync={Boolean(latestRun && isTerminalRunTrigger(latestRun.trigger) && (latestRun.status === "RUNNING" || latestRun.status === "UNKNOWN"))}
         outputFormat={latestRun?.outputFormat === "json" ? "json" : "text"}
         workHeader={<div className="work-toolbar-identity flex min-w-0 items-center gap-2">
-          <Link href="/work" title="Back to Work Board" aria-label="Back to Work Board" className="work-toolbar-control grid size-9 shrink-0 place-items-center rounded-md text-neutral-500 hover:bg-neutral-800 hover:text-emerald-300">
+          <Link href="/work" title="Back to Work Board" aria-label="Back to Work Board" className="work-toolbar-control grid size-8 shrink-0 place-items-center rounded-md text-neutral-500 hover:bg-neutral-800 hover:text-emerald-300">
             <ArrowLeft size={15} aria-hidden="true" />
           </Link>
-          <h1 title={work.name} className="min-w-0 truncate text-sm font-bold text-white">{work.name}</h1>
-          <span className="shrink-0 rounded-full border border-neutral-700 bg-neutral-900 px-2 py-1 font-mono text-[10px] font-semibold text-neutral-400">{work.status}</span>
+          <h1 title={work.name} className="min-w-0 truncate text-sm font-bold tracking-[-0.01em] text-white">{work.name}</h1>
+          <span className="work-status-pill shrink-0 font-mono" data-status={work.status}>{work.status}</span>
           <details key={`details:${work.id}`} name="work-toolbar-panels" className="work-toolbar-details min-w-0 shrink-0 text-xs">
             <summary title="Work details" aria-label="Work details" className="work-toolbar-control flex size-8 cursor-pointer list-none items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 [&::-webkit-details-marker]:hidden">
               <Info size={15} aria-hidden="true" />

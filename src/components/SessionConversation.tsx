@@ -51,7 +51,7 @@ import { transformConversationImageSrc, transformConversationLinkHref } from "@/
 import AssistantReplyCopyActions from "@/components/AssistantReplyCopyActions";
 import type { ConversationPin } from "@/lib/conversation-pin-types";
 import PairedSessionPanels, {
-  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, pairedViewSlots, readPairedSessionView,
+  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, PairedSessionTabs, pairedViewSlots, readPairedSessionView,
   type PairedLaneControl, type PairedResultFilesAction, type PairedSessionView,
   type PairedTerminalResumeAction, type SessionSlotDescriptor,
 } from "@/components/PairedSessionPanels";
@@ -1606,6 +1606,45 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
           : null,
   } : undefined;
 
+  const pairedTabsPrefix = `${panelPrefix}-paired`;
+  const pairedNavInToolbar = Boolean(paired && hasWorkspace);
+  const paneToggles = hasWorkspace ? (
+    <div className="work-pane-toggles" role="group" aria-label="Panel layout">
+      <button
+        type="button"
+        onClick={() => setPaneCollapsed("left")}
+        aria-pressed={!collapsedPanes.left}
+        aria-controls={sidebarId}
+        aria-label={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
+        title={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
+        className={`work-toolbar-control work-pane-toggle-left size-8 place-items-center rounded-md transition ${
+          collapsedPanes.left
+            ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+            : "work-pane-toggle-active text-neutral-100"
+        }`}
+      >
+        {collapsedPanes.left ? <PanelLeftOpen size={15} aria-hidden="true" /> : <PanelLeftClose size={15} aria-hidden="true" />}
+      </button>
+      {fileBrowser && (
+        <button
+          type="button"
+          onClick={() => setPaneCollapsed("right")}
+          aria-pressed={!collapsedPanes.right}
+          aria-controls={filesId}
+          aria-label={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
+          title={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
+          className={`work-toolbar-control work-pane-toggle-right size-8 place-items-center rounded-md transition ${
+            collapsedPanes.right
+              ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
+              : "work-pane-toggle-active text-neutral-100"
+          }`}
+        >
+          {collapsedPanes.right ? <PanelRightOpen size={15} aria-hidden="true" /> : <PanelRightClose size={15} aria-hidden="true" />}
+        </button>
+      )}
+    </div>
+  ) : null;
+
   return (
     <ConversationPinsProvider workId={workId} runId={runId} sessionId={data?.sessionId ?? null}
       activePin={pinTarget} onActivePinChange={setPinTarget} onNavigate={navigateToPin}>
@@ -1627,6 +1666,17 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
           <Radio size={14} aria-hidden="true" />
           Session conversation
         </h2>
+        {pairedNavInToolbar && (
+          <PairedSessionTabs
+            view={pairedView}
+            setView={setPairedView}
+            locked={sending || frozenDraft}
+            slots={pairedDescriptors}
+            idPrefix={pairedTabsPrefix}
+            onSelect={() => setSelectedPanel("conversation")}
+            inToolbar
+          />
+        )}
         {!paired && <div className={`flex shrink-0 items-center gap-1${workHeader ? " work-toolbar-view-switch" : ""}`} role="tablist" aria-label="Session view">
           {(["conversation", "raw"] as const).map((tab) => <button key={tab} type="button" role="tab" aria-selected={view === tab}
             onClick={() => { setSelectedPanel("conversation"); setView(tab); }} className={`work-toolbar-control min-h-8 rounded-md px-2 py-1 text-xs font-semibold ${view === tab ? "bg-neutral-800 text-neutral-100" : "text-neutral-300 hover:text-neutral-100"}`}>
@@ -1640,43 +1690,17 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
           {view === "conversation" && <button type="button" title="Latest messages" aria-label="Latest messages" onClick={showLatest}
             className="work-toolbar-control grid size-8 place-items-center rounded-md hover:bg-neutral-800"><ArrowDown size={14} aria-hidden="true" /></button>}
         </div>}
-        {hasWorkspace && (
-          <div className="work-pane-toggles" role="group" aria-label="Panel layout">
-            <button
-              type="button"
-              onClick={() => setPaneCollapsed("left")}
-              aria-pressed={!collapsedPanes.left}
-              aria-controls={sidebarId}
-              aria-label={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
-              title={collapsedPanes.left ? "Expand left panel" : "Collapse left panel"}
-              className={`work-toolbar-control work-pane-toggle-left size-8 place-items-center rounded-md transition ${
-                collapsedPanes.left
-                  ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
-                  : "bg-neutral-800/70 text-neutral-200 hover:bg-neutral-800"
-              }`}
-            >
-              {collapsedPanes.left ? <PanelLeftOpen size={15} aria-hidden="true" /> : <PanelLeftClose size={15} aria-hidden="true" />}
-            </button>
-            {fileBrowser && (
-              <button
-                type="button"
-                onClick={() => setPaneCollapsed("right")}
-                aria-pressed={!collapsedPanes.right}
-                aria-controls={filesId}
-                aria-label={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
-                title={collapsedPanes.right ? "Expand Work files panel" : "Collapse Work files panel"}
-                className={`work-toolbar-control work-pane-toggle-right size-8 place-items-center rounded-md transition ${
-                  collapsedPanes.right
-                    ? "text-neutral-500 hover:bg-neutral-800 hover:text-neutral-200"
-                    : "bg-neutral-800/70 text-neutral-200 hover:bg-neutral-800"
-                }`}
-              >
-                {collapsedPanes.right ? <PanelRightOpen size={15} aria-hidden="true" /> : <PanelRightClose size={15} aria-hidden="true" />}
-              </button>
-            )}
+        {pairedNavInToolbar ? (
+          <div className="work-toolbar-end flex shrink-0 items-center gap-2">
+            {paneToggles}
+            {workActions}
           </div>
+        ) : (
+          <>
+            {paneToggles}
+            {workActions}
+          </>
         )}
-        {workActions}
       </Toolbar>}
       <WorkWorkspace
         sidebar={sidebar}
@@ -1696,6 +1720,8 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
           </div> : notices}
           {paired ? <PairedSessionPanels view={pairedView} setView={setPairedView} locked={sending || frozenDraft}
             slots={pairedDescriptors}
+            idPrefix={pairedNavInToolbar ? pairedTabsPrefix : undefined}
+            hideNavigation={pairedNavInToolbar}
             renderLane={(slotKey, shown) => {
               const slot = pairedSlots.find((item) => item.slotKey === slotKey);
               if (!slot) return null;

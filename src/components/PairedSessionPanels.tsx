@@ -348,20 +348,97 @@ export function PairedLaneToolbar({
   </header>;
 }
 
+export function PairedSessionTabs({
+  view,
+  setView,
+  locked,
+  slots = DEFAULT_PAIRED_SLOTS,
+  idPrefix,
+  onSelect,
+  inToolbar = false,
+}: {
+  view: PairedSessionView;
+  setView: (view: PairedSessionView) => void;
+  locked: boolean;
+  slots?: readonly SessionSlotDescriptor[];
+  idPrefix: string;
+  onSelect?: (view: PairedSessionView) => void;
+  inToolbar?: boolean;
+}) {
+  const isLegacy = isLegacyPairDescriptors(slots);
+  const views: PairedSessionView[] = ["both", ...slots.map((slot) => slot.slotKey)];
+
+  function handleSelect(next: PairedSessionView) {
+    if (locked && next !== view) return;
+    onSelect?.(next);
+    if (next !== view) setView(next);
+  }
+
+  const tablist = (
+    <div role="tablist" aria-label="Session focus" className={`work-paired-tabs${inToolbar ? " work-paired-tabs-toolbar" : ""}`}
+      onKeyDown={(event) => {
+        if (locked || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const index = views.indexOf(view);
+        const next = views[event.key === "Home" ? 0 : event.key === "End" ? views.length - 1
+          : (index + (event.key === "ArrowLeft" ? -1 : 1) + views.length) % views.length];
+        handleSelect(next);
+        document.getElementById(`${idPrefix}-${next}`)?.focus();
+      }}>
+      {views.map((value) => {
+        const slot = value === "both" ? null : slots.find((item) => item.slotKey === value);
+        return <button key={value} id={`${idPrefix}-${value}`} type="button" role="tab"
+          aria-selected={value === view} aria-controls={`${idPrefix}-panel`} tabIndex={value === view ? 0 : -1}
+          disabled={locked && value !== view} onClick={() => handleSelect(value)}
+          data-engine={slot?.engine}
+          className="work-paired-tab">
+          {value === "both" && <Columns2 size={inToolbar ? 13 : 15} aria-hidden="true" />}
+          {value === "both" ? (isLegacy ? "Both" : `All (${slots.length})`) : (
+            <>
+              {slot && <span className="work-paired-tab-dot" data-engine={slot.engine} aria-hidden="true" />}
+              <span>{slot?.label ?? value}</span>
+              {slot?.model && <span className="work-paired-tab-model">{slot.model}</span>}
+            </>
+          )}
+        </button>;
+      })}
+    </div>
+  );
+
+  if (!inToolbar) return tablist;
+
+  return (
+    <div className="work-paired-toolbar-nav">
+      {tablist}
+      {locked && (
+        <span role="status" className="work-paired-toolbar-lock" title="Target locked for this draft">
+          <AlertCircle size={13} aria-hidden="true" />
+          <span className="sr-only xl:not-sr-only">Target locked</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
 export default function PairedSessionPanels({
   view,
   setView,
   locked,
   slots = DEFAULT_PAIRED_SLOTS,
+  idPrefix,
+  hideNavigation = false,
   renderLane,
 }: {
   view: PairedSessionView;
   setView: (view: PairedSessionView) => void;
   locked: boolean;
   slots?: readonly SessionSlotDescriptor[];
+  idPrefix?: string;
+  hideNavigation?: boolean;
   renderLane: (slotKey: string, visible: boolean) => ReactNode;
 }) {
-  const prefix = useId();
+  const generatedPrefix = useId();
+  const prefix = idPrefix ?? generatedPrefix;
   const { min, max, initial } = pairedSessionSplitLimits;
   const [split, setSplit] = useState<number>(initial);
   const editedSplit = useRef(false);
@@ -370,10 +447,12 @@ export default function PairedSessionPanels({
   const grid = useRef<HTMLDivElement>(null);
   const laneRefs = useRef<Map<string, HTMLDivElement | null>>(new Map());
   const isTwoLanes = slots.length === 2;
-  const isLegacy = isLegacyPairDescriptors(slots);
-  const views: PairedSessionView[] = ["both", ...slots.map((slot) => slot.slotKey)];
   const focusedSlot = view === "both" ? null : slots.find((slot) => slot.slotKey === view) ?? null;
   const hasCustomLaneWidths = !isTwoLanes && slots.some((slot) => typeof laneWidths[slot.slotKey] === "number");
+
+  useEffect(() => {
+    if (grid.current) applyPairedSessionSplit(grid.current.style, null);
+  }, [view]);
 
   useEffect(() => {
     if (!isTwoLanes) return;
@@ -495,33 +574,14 @@ export default function PairedSessionPanels({
   }
 
   return <div className="work-paired-sessions">
-    <div className="work-paired-navigation">
-      <div role="tablist" aria-label="Session focus" className="work-paired-tabs"
-        onKeyDown={(event) => {
-          if (locked || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-          event.preventDefault();
-          const index = views.indexOf(view);
-          const next = views[event.key === "Home" ? 0 : event.key === "End" ? views.length - 1
-            : (index + (event.key === "ArrowLeft" ? -1 : 1) + views.length) % views.length];
-          switchView(next);
-          document.getElementById(`${prefix}-${next}`)?.focus();
-        }}>
-        {views.map((value) => {
-          const slot = value === "both" ? null : slots.find((item) => item.slotKey === value);
-          return <button key={value} id={`${prefix}-${value}`} type="button" role="tab"
-            aria-selected={value === view} aria-controls={`${prefix}-panel`} tabIndex={value === view ? 0 : -1}
-            disabled={locked && value !== view} onClick={() => switchView(value)}
-            className="work-paired-tab">
-            {value === "both" && <Columns2 size={15} aria-hidden="true" />}
-            {value === "both" ? (isLegacy ? "Both" : `All (${slots.length})`) : (
-              <>
-                <span>{slot?.label ?? value}</span>
-                {slot?.model && <span className="work-paired-tab-model">{slot.model}</span>}
-              </>
-            )}
-          </button>;
-        })}
-      </div>
+    {!hideNavigation && <div className="work-paired-navigation">
+      <PairedSessionTabs
+        view={view}
+        setView={switchView}
+        locked={locked}
+        slots={slots}
+        idPrefix={prefix}
+      />
       <div className="work-paired-view-meta">
         <p className={`work-paired-view-hint${!locked && view === "both" ? " work-paired-resize-hint" : ""}`}>
           {locked ? <><AlertCircle size={13} aria-hidden="true" /> Target locked for this draft</>
@@ -541,13 +601,24 @@ export default function PairedSessionPanels({
           </button>
         )}
       </div>
-    </div>
+    </div>}
     {view === "both" && <div className={`work-paired-jumps${!isTwoLanes ? " work-paired-jumps-always" : ""}`} role="group" aria-label="Jump to a conversation without changing Follow Up destinations">
       <span aria-hidden="true">Jump to</span>
       {slots.map((slot) => <button key={slot.slotKey} type="button" className="work-toolbar-action"
         aria-label={`Jump to ${slot.label}`} aria-controls={`${prefix}-lane-${slot.slotKey}`} onClick={() => jumpToSlot(slot.slotKey)}>
         {slot.label}
       </button>)}
+      {hideNavigation && !locked && hasCustomLaneWidths && (
+        <button
+          type="button"
+          onClick={resetAllLaneWidths}
+          className="work-toolbar-action work-paired-reset-widths ml-auto"
+          title="Reset all Session column widths to default"
+        >
+          <RotateCcw size={12} aria-hidden="true" />
+          Reset widths
+        </button>
+      )}
     </div>}
     <div ref={grid} id={`${prefix}-panel`} role="tabpanel" aria-labelledby={`${prefix}-${view}`}
       className="work-paired-grid" data-paired-view={view} data-multi-lanes={!isTwoLanes ? "true" : undefined}>

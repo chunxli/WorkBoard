@@ -319,5 +319,21 @@ describe("remembered common root directory", () => {
     expect(text(selectedRow)).toContain("2612090040001730_Yingshu");
     const selectedButton = find(selectedRow, (child) => child.props["aria-pressed"] === true);
     expect(selectedButton?.props.title).toBe("C:\\cases\\2612090040001730_Yingshu");
+
+    // Clicking the explicit subfolder chevron drills into that folder without requiring double-click.
+    const drillInButton = find(selectedRow, (child) => child.props["aria-label"] === "Open subfolder 2612090040001730_Yingshu");
+    expect(drillInButton).not.toBeNull();
+    fetchMock.mockResolvedValueOnce(Response.json({
+      current: "C:\\cases\\2612090040001730_Yingshu",
+      parent: "C:\\cases",
+      entries: [{ name: "nested-logs", path: "C:\\cases\\2612090040001730_Yingshu\\nested-logs" }],
+    }));
+    drillInButton?.props.onClick?.();
+    render("user-a", roots, "C:\\cases\\2612090040001730_Yingshu");
+    const drillCleanup = hooks.effects[1]();
+    if (drillCleanup) cleanups.push(drillCleanup);
+    await vi.advanceTimersByTimeAsync(0);
+    render("user-a", roots, "C:\\cases\\2612090040001730_Yingshu");
+    expect(text(tree)).toContain("nested-logs");
   });
 });

@@ -30,6 +30,22 @@ describe("paired Session reading controls", () => {
     expect(focused).toContain("CASEIQ test history");
   });
 
+  it("supports hiding the inline navigation row while keeping tabpanel linkage to external toolbar tabs", () => {
+    const markup = renderToStaticMarkup(
+      <PairedSessionPanels
+        view="CLI"
+        locked={false}
+        idPrefix="toolbar-paired"
+        hideNavigation
+        setView={() => {}}
+        renderLane={(lane) => <p>{lane} test history</p>}
+      />,
+    );
+    expect(markup).not.toContain('class="work-paired-navigation"');
+    expect(markup).not.toContain('role="tablist"');
+    expect(markup).toContain('id="toolbar-paired-panel" role="tabpanel" aria-labelledby="toolbar-paired-CLI"');
+  });
+
   it("highlights only the exact Session's jump control when unread messages are appended", () => {
     const toolbar = (lane: "CLI" | "CASEIQ", newMessages: boolean, raw = false) => renderToStaticMarkup(
       <PairedLaneToolbar lane={lane} sessionId={`${lane}-fixture-session`} headingId="lane-heading" raw={raw}
