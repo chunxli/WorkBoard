@@ -1,6 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   analyzeCopilotSessionEvents,
+  readCopilotSessionShutdownAt,
   subtractCopilotTokenUsage,
 } from "./copilot-session-insights";
 
@@ -86,5 +91,53 @@ describe("Copilot session insights", () => {
       outputTokens: 20,
       models: ["gpt-main", "gpt-new"],
     });
+  });
+
+  it("reads only the tail of events.jsonl to detect a terminal session.shutdown after the attempt started", async () => {
+    const base = await mkdtemp(path.join(tmpdir(), "workboard-shutdown-tail-"));
+    try {
+      const sessionId = randomUUID();
+      const sessionDir = path.join(base, "session-state", sessionId);
+      const eventsPath = path.join(sessionDir, "events.jsonl");
+      await mkdir(sessionDir, { recursive: true });
+
+      const attemptStart = Date.parse("2026-12-15T03:00:00.000Z");
+      const padding = JSON.stringify({ type: "assistant.message", data: { content: "x".repeat(80_000) } });
+
+      // Older shutdown from a previous run should be ignored.
+      await writeFile(
+        eventsPath,
+        `${padding}\n${JSON.stringify({ type: "session.shutdown", timestamp: "2026-12-15T02:55:00.000Z" })}\n`,
+        "utf8",
+      );
+      expect(await readCopilotSessionShutdownAt(sessionId, attemptStart, base)).toBeNull();
+
+      // Incomplete trailing line (no newline) should be ignored.
+      await writeFile(
+        eventsPath,
+        `${padding}\n${JSON.stringify({ type: "session.shutdown", timestamp: "2026-12-15T03:01:00.000Z" })}`,
+        "utf8",
+      );
+      expect(await readCopilotSessionShutdownAt(sessionId, attemptStart, base)).toBeNull();
+
+      // Complete terminal session.shutdown at/after attemptStart should be detected even past 64 KiB.
+      await writeFile(
+        eventsPath,
+        `${padding}\n${JSON.stringify({ type: "session.shutdown", timestamp: "2026-12-15T03:01:00.000Z" })}\n`,
+        "utf8",
+      );
+      const signal = await readCopilotSessionShutdownAt(sessionId, attemptStart, base);
+      expect(signal?.shutdownAtMs).toBe(Date.parse("2026-12-15T03:01:00.000Z"));
+
+      // Any subsequent event invalidates the terminal shutdown signal.
+      await writeFile(
+        eventsPath,
+        `${padding}\n${JSON.stringify({ type: "session.shutdown", timestamp: "2026-12-15T03:01:00.000Z" })}\n${JSON.stringify({ type: "session.resume", timestamp: "2026-12-15T03:02:00.000Z" })}\n`,
+        "utf8",
+      );
+      expect(await readCopilotSessionShutdownAt(sessionId, attemptStart, base)).toBeNull();
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
   });
 });

@@ -1,5 +1,6 @@
+import { open } from "node:fs/promises";
 import { CopilotCompletionTracker, type CopilotCompletionSummary } from "@/lib/copilot-completion";
-import { readCopilotSessionSnapshot } from "@/lib/copilot-session-compat";
+import { getCopilotSessionEventsPath, readCopilotSessionSnapshot } from "@/lib/copilot-session-compat";
 
 interface ModelUsageMetrics {
   requests: number;
@@ -147,6 +148,67 @@ export function subtractCopilotTokenUsage(
     models: Object.keys(modelUsage),
     modelUsage,
   };
+}
+
+export interface CopilotSessionShutdownSignal {
+  shutdownAtMs: number;
+  fileMtimeMs: number;
+}
+
+const SESSION_SHUTDOWN_TAIL_BYTES = 64 * 1024;
+
+/**
+ * Reads only the tail of a session's events.jsonl (bounded to 64 KiB) and returns a signal
+ * when the very last complete event is `session.shutdown` written on or after `afterMs`.
+ */
+export async function readCopilotSessionShutdownAt(
+  sessionId: string,
+  afterMs: number,
+  baseDirectory?: string,
+): Promise<CopilotSessionShutdownSignal | null> {
+  let eventsPath: string;
+  try {
+    eventsPath = getCopilotSessionEventsPath(sessionId, baseDirectory);
+  } catch {
+    return null;
+  }
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    handle = await open(/* turbopackIgnore: true */ eventsPath, "r");
+    const info = await handle.stat();
+    if (info.size <= 0) return null;
+    const readSize = Math.min(info.size, SESSION_SHUTDOWN_TAIL_BYTES);
+    const offset = info.size - readSize;
+    const buffer = Buffer.allocUnsafe(readSize);
+    const { bytesRead } = await handle.read(buffer, 0, readSize, offset);
+    if (bytesRead <= 0) return null;
+    const text = buffer.subarray(0, bytesRead).toString("utf8");
+    // Require a trailing newline so we never act on a partially flushed final record.
+    if (!/\r?\n\s*$/.test(text)) return null;
+    const lines = text.split(/\r?\n/);
+    if (offset > 0) lines.shift();
+    let lastLine = "";
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const candidate = lines[index]?.trim();
+      if (candidate) {
+        lastLine = candidate;
+        break;
+      }
+    }
+    if (!lastLine) return null;
+    const parsed = JSON.parse(lastLine) as { type?: unknown; timestamp?: unknown };
+    if (parsed.type !== "session.shutdown") return null;
+    const eventTimeMs =
+      typeof parsed.timestamp === "string" && Number.isFinite(Date.parse(parsed.timestamp))
+        ? Date.parse(parsed.timestamp)
+        : info.mtimeMs;
+    if (eventTimeMs < afterMs - 2_000) return null;
+    return { shutdownAtMs: eventTimeMs, fileMtimeMs: info.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 export function serializeCopilotTokenUsage(usage: CopilotTokenUsage | null) {

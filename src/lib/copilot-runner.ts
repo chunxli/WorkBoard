@@ -10,12 +10,13 @@ import {
   resolveSupportIqCliBridgeArgs,
 } from "@/lib/copilot-entra";
 import { stepDownReasoningEffort } from "@/lib/copilot-model-catalog";
-import { stopCopilotProcess } from "@/lib/copilot-process";
+import { inspectWindowsProcessExitHang, stopCopilotProcess } from "@/lib/copilot-process";
 import { createLineStreamRedactor, redactSensitiveToolOutput } from "@/lib/secret-redaction";
 import { ensureWindowsCredentialManagerHeadroom } from "@/lib/windows-credential-manager";
 import { workspaceInstructionEnvironment, type PairedCopilotWorkspace } from "@/lib/work-pair-directories";
 import {
   readCopilotSessionInsights,
+  readCopilotSessionShutdownAt,
   subtractCopilotTokenUsage,
   type CopilotTokenUsage,
 } from "@/lib/copilot-session-insights";
@@ -52,6 +53,15 @@ export interface StartCopilotRunOptions {
   executable?: string;
   executableArgs?: string[];
   trackProcessStats?: boolean;
+  /** @internal Override exit-teardown hang detection intervals (primarily for tests). */
+  exitHangCheck?: {
+    pollIntervalMs?: number;
+    idleBeforeProbeMs?: number;
+    shutdownBannerDelayMs?: number;
+    postShutdownGraceMs?: number;
+    windowsProbeIntervalMs?: number;
+    confirmDelayMs?: number;
+  };
   /** Fired synchronously right after the child process spawns, so callers can persist pid/command early. */
   onSpawn?: (info: { pid: number | null; command: string; model: string | null }) => void | Promise<void>;
 }
@@ -388,7 +398,17 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
       let settled = false;
       let recentOutput = "";
       let statsTimer: NodeJS.Timeout | undefined;
+      let exitHangTimer: NodeJS.Timeout | undefined;
       let pendingWrites = Promise.resolve();
+      const attemptStartedAtMs = Date.now();
+      let lastOutputAt = attemptStartedAtMs;
+      let shutdownBannerObservedAt: number | null = null;
+      let jsonShutdownObservedAt: number | null = null;
+      let fileShutdownObservedAt: number | null = null;
+      let lastWindowsProbeAt = 0;
+      let exitHangCheckInFlight = false;
+      let reapedExitHang = false;
+      let reapedExitCode: number | null = null;
       const completionTracker = new CopilotCompletionTracker();
 
       const child: ChildProcessWithoutNullStreams = spawn(
@@ -469,6 +489,7 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         streamLogPath?: string,
         trackCompletion = false
       ) => {
+        lastOutputAt = Date.now();
         if (trackCompletion) completionTracker.push(text);
         const combined = (which === "stdout" ? stdoutCarry : stderrCarry) + text;
         const parts = combined.split("\n");
@@ -476,12 +497,145 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         if (which === "stdout") stdoutCarry = nextCarry;
         else stderrCarry = nextCarry;
         if (parts.length > 0) {
+          for (const rawLine of parts) {
+            if (which === "stderr" && shutdownBannerObservedAt === null && /^\s*Resume\s+copilot\s+--resume=/.test(rawLine)) {
+              shutdownBannerObservedAt = Date.now();
+            } else if (
+              which === "stdout" &&
+              opts.outputFormat === "json" &&
+              jsonShutdownObservedAt === null &&
+              rawLine.includes("session.shutdown")
+            ) {
+              try {
+                const parsed = JSON.parse(rawLine) as { type?: unknown };
+                if (parsed.type === "session.shutdown") jsonShutdownObservedAt = Date.now();
+              } catch {
+                // Ignore non-JSON lines.
+              }
+            }
+          }
           emitRedactedLines(parts, true, which, streamLogPath);
         }
       };
 
       child.stdout.on("data", (text: string) => handleChunk(text, "stdout", opts.stdoutLogPath, true));
       child.stderr.on("data", (text: string) => handleChunk(text, "stderr", opts.stderrLogPath));
+
+      if (child.pid) {
+        const pid = child.pid;
+        const pollIntervalMs = opts.exitHangCheck?.pollIntervalMs ?? 10_000;
+        const idleBeforeProbeMs = opts.exitHangCheck?.idleBeforeProbeMs ?? 20_000;
+        const shutdownBannerDelayMs = opts.exitHangCheck?.shutdownBannerDelayMs ?? 10_000;
+        const postShutdownGraceMs = opts.exitHangCheck?.postShutdownGraceMs ?? 30_000;
+        const windowsProbeIntervalMs = opts.exitHangCheck?.windowsProbeIntervalMs ?? 25_000;
+        const confirmDelayMs = opts.exitHangCheck?.confirmDelayMs ?? 2_000;
+
+        const checkExitHang = async () => {
+          if (
+            settled ||
+            timedOut ||
+            reapedExitHang ||
+            exitHangCheckInFlight ||
+            cancelledRunIds.has(opts.runId) ||
+            child.exitCode !== null ||
+            child.signalCode !== null
+          ) {
+            return;
+          }
+          const now = Date.now();
+          const idleMs = now - lastOutputAt;
+          const bannerReady =
+            shutdownBannerObservedAt !== null && now - shutdownBannerObservedAt >= shutdownBannerDelayMs;
+          const jsonShutdownReady =
+            jsonShutdownObservedAt !== null && now - jsonShutdownObservedAt >= shutdownBannerDelayMs;
+          if (!bannerReady && !jsonShutdownReady && idleMs < idleBeforeProbeMs) return;
+
+          exitHangCheckInFlight = true;
+          try {
+            let fileShutdown: { shutdownAtMs: number; fileMtimeMs: number } | null = null;
+            if (opts.sessionId) {
+              fileShutdown = await readCopilotSessionShutdownAt(opts.sessionId, attemptStartedAtMs).catch(() => null);
+              if (fileShutdown) {
+                fileShutdownObservedAt ??= Math.min(now, fileShutdown.shutdownAtMs);
+              } else {
+                fileShutdownObservedAt = null;
+              }
+            }
+            const shutdownAt = jsonShutdownObservedAt ?? fileShutdownObservedAt;
+            const hasShutdownSignal = bannerReady || shutdownAt !== null;
+
+            if (process.platform === "win32") {
+              const minProbeGap = hasShutdownSignal ? Math.min(windowsProbeIntervalMs, shutdownBannerDelayMs) : windowsProbeIntervalMs;
+              if (now - lastWindowsProbeAt >= minProbeGap) {
+                lastWindowsProbeAt = now;
+                const hang = await inspectWindowsProcessExitHang(pid, confirmDelayMs).catch(() => null);
+                if (
+                  hang?.stuckInExitTeardown &&
+                  !settled &&
+                  !timedOut &&
+                  !cancelledRunIds.has(opts.runId)
+                ) {
+                  const observedCode = hang.exitCode ?? 0;
+                  console.warn(
+                    `[Work Board] Native CLI process ${pid} for Run ${opts.runId} deadlocked during Windows exit teardown after recording exit code ${observedCode}; terminating process tree to preserve completion.`
+                  );
+                  reapedExitHang = true;
+                  reapedExitCode = observedCode;
+                  try {
+                    await stopCopilotProcess(child, { exitCode: observedCode });
+                  } catch (error) {
+                    reapedExitHang = false;
+                    reapedExitCode = null;
+                    console.warn("[Work Board] Could not reap exit-deadlocked native CLI process.", pid, error);
+                  }
+                  return;
+                }
+              }
+            }
+
+            // Cross-platform fallback when the CLI wrote `session.shutdown` yet hung before ExitProcess.
+            const checkNow = Date.now();
+            const postShutdownIdleMs = checkNow - lastOutputAt;
+            const fileQuietEnough =
+              !fileShutdown || checkNow - fileShutdown.fileMtimeMs >= idleBeforeProbeMs;
+            if (
+              shutdownAt !== null &&
+              checkNow - shutdownAt >= postShutdownGraceMs &&
+              postShutdownIdleMs >= idleBeforeProbeMs &&
+              fileQuietEnough &&
+              !settled &&
+              !timedOut &&
+              !cancelledRunIds.has(opts.runId)
+            ) {
+              const confirmedShutdown =
+                jsonShutdownObservedAt !== null ||
+                (opts.sessionId
+                  ? (await readCopilotSessionShutdownAt(opts.sessionId, attemptStartedAtMs).catch(() => null)) !== null
+                  : false);
+              if (!confirmedShutdown || settled || timedOut || cancelledRunIds.has(opts.runId)) return;
+              console.warn(
+                `[Work Board] Native CLI process ${pid} for Run ${opts.runId} remained alive after session.shutdown; terminating stuck teardown process.`
+              );
+              reapedExitHang = true;
+              reapedExitCode = 0;
+              try {
+                await stopCopilotProcess(child, { exitCode: 0 });
+              } catch (error) {
+                reapedExitHang = false;
+                reapedExitCode = null;
+                console.warn("[Work Board] Could not reap post-shutdown hung native CLI process.", pid, error);
+              }
+            }
+          } finally {
+            exitHangCheckInFlight = false;
+          }
+        };
+
+        exitHangTimer = setInterval(() => {
+          void checkExitHang();
+        }, pollIntervalMs);
+        exitHangTimer.unref?.();
+      }
 
       const finish = async (
         exitCode: number | null,
@@ -550,14 +704,16 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         settled = true;
         clearTimeout(timer);
         clearInterval(statsTimer);
+        clearInterval(exitHangTimer);
         void finish(null, false, err.message);
       });
 
-      child.on("close", async (code) => {
+      child.on("close", async (rawCode) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         clearInterval(statsTimer);
+        clearInterval(exitHangTimer);
         if (stdoutCarry) {
           emitRedactedLines([stdoutCarry], false, "stdout", opts.stdoutLogPath);
           stdoutCarry = "";
@@ -567,6 +723,10 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
           stderrCarry = "";
         }
         const cancelled = cancelledRunIds.has(opts.runId);
+        const code =
+          reapedExitHang && !cancelled && !timedOut && reapedExitCode !== null
+            ? reapedExitCode
+            : rawCode;
         const outputCompletion = completionTracker.finish();
         const sessionAttemptInsights = opts.sessionId
           ? await readCopilotSessionInsights(opts.sessionId, sessionEventCursor).catch(() => null)

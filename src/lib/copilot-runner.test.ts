@@ -43,6 +43,16 @@ if (scenario === 'hang') {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   save({ childPid: child.pid });
   setInterval(() => {}, 1000);
+} else if (scenario === 'hang-after-answer') {
+  save({});
+  process.stdout.write('Final text answer before exit deadlock\\n');
+  process.stderr.write('Resume     copilot --resume=' + args[args.indexOf('--session-id') + 1] + '\\n');
+  setInterval(() => {}, 1000);
+} else if (scenario === 'hang-after-json-shutdown') {
+  save({});
+  emit({ type: 'assistant.message', data: { content: 'Final JSON answer before shutdown hang' } });
+  emit({ type: 'session.shutdown', timestamp: new Date().toISOString(), data: {} });
+  setInterval(() => {}, 1000);
 } else {
   save({});
   if (scenario === 'stdin') {
@@ -266,5 +276,87 @@ describe("native CLI process execution without SDK", () => {
     expect(isNativeCopilotRunActive(input.runId)).toBe(false);
     await vi.waitFor(() => expect(() => process.kill(childPid!, 0)).toThrow());
     expect(() => process.kill(sibling.pid!, 0)).not.toThrow();
+  }, 20000);
+
+  it.skipIf(process.platform !== "win32")("reaps a Windows process deadlocked during exit teardown while preserving its recorded exit code", async () => {
+    const probe = vi
+      .spyOn(processControl, "inspectWindowsProcessExitHang")
+      .mockResolvedValue({ stuckInExitTeardown: true, exitCode: 0, exited: false });
+    const stop = vi.spyOn(processControl, "stopCopilotProcess");
+    mocks.insights.mockResolvedValue({
+      eventCount: 2,
+      completion: {
+        taskComplete: false,
+        sessionIdle: false,
+        rootFinalOutput: "Final text answer before exit deadlock",
+        openSubagents: [],
+        openTools: [],
+        cancelledSubagents: [],
+        failedSubagents: [],
+        aborted: false,
+      },
+      usage: null,
+    });
+    const input = options("hang-after-answer");
+    const result = await startCopilotRun({
+      ...input,
+      outputFormat: "text",
+      timeoutSeconds: 15,
+      exitHangCheck: {
+        pollIntervalMs: 50,
+        idleBeforeProbeMs: 50,
+        shutdownBannerDelayMs: 50,
+        postShutdownGraceMs: 60_000,
+        windowsProbeIntervalMs: 50,
+        confirmDelayMs: 0,
+      },
+    });
+    expect(probe).toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledWith(expect.anything(), { exitCode: 0 });
+    expect(result).toMatchObject({
+      exitCode: 0,
+      timedOut: false,
+      cancelled: false,
+      incomplete: false,
+      finalOutput: "Final text answer before exit deadlock",
+    });
+  }, 20000);
+
+  it("reaps a CLI process that remains alive after emitting session.shutdown", async () => {
+    vi.spyOn(processControl, "inspectWindowsProcessExitHang")
+      .mockResolvedValue({ stuckInExitTeardown: false, exitCode: null, exited: false });
+    const stop = vi.spyOn(processControl, "stopCopilotProcess");
+    const input = options("hang-after-json-shutdown");
+    const result = await startCopilotRun({
+      ...input,
+      outputFormat: "json",
+      timeoutSeconds: 15,
+      exitHangCheck: {
+        pollIntervalMs: 50,
+        idleBeforeProbeMs: 80,
+        shutdownBannerDelayMs: 50,
+        postShutdownGraceMs: 100,
+        windowsProbeIntervalMs: 50,
+        confirmDelayMs: 0,
+      },
+    });
+    expect(stop).toHaveBeenCalledWith(expect.anything(), { exitCode: 0 });
+    expect(result).toMatchObject({
+      exitCode: 0,
+      timedOut: false,
+      cancelled: false,
+      incomplete: false,
+    });
+  }, 20000);
+
+  it.skipIf(process.platform !== "win32")("inspects live and exited Windows process handles accurately", async () => {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+    siblings.push(child);
+    expect(child.pid).toBeTypeOf("number");
+    const active = await processControl.inspectWindowsProcessExitHang(child.pid!, 0);
+    expect(active).toEqual({ stuckInExitTeardown: false, exitCode: null, exited: false });
+    await processControl.stopCopilotProcess(child, { exitCode: 0 });
+    const exited = await processControl.inspectWindowsProcessExitHang(child.pid!, 0);
+    expect(exited).toEqual({ stuckInExitTeardown: false, exitCode: null, exited: true });
   }, 20000);
 });
