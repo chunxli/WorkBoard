@@ -1,5 +1,7 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdir, appendFile } from "node:fs/promises";
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
+import { mkdir, appendFile, rm, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import pidusage from "pidusage";
@@ -83,7 +85,7 @@ interface RunProcessStats {
 // and the SSE route handler two disconnected copies of this state.
 const globalForRunner = globalThis as unknown as {
   copilotRunEmitters?: Map<string, EventEmitter>;
-  copilotRunProcesses?: Map<string, ChildProcessWithoutNullStreams>;
+  copilotRunProcesses?: Map<string, ChildProcess>;
   copilotCancelledRunIds?: Set<string>;
   copilotRunStats?: Map<string, RunProcessStats>;
   copilotRunStops?: Map<string, Promise<boolean>>;
@@ -94,7 +96,7 @@ const globalForRunner = globalThis as unknown as {
 const runEmitters = globalForRunner.copilotRunEmitters ?? new Map<string, EventEmitter>();
 // In-flight child processes, keyed by runId, so a run can be cancelled on demand.
 const runProcesses =
-  globalForRunner.copilotRunProcesses ?? new Map<string, ChildProcessWithoutNullStreams>();
+  globalForRunner.copilotRunProcesses ?? new Map<string, ChildProcess>();
 // Runs that were explicitly cancelled, so their `close` handler reports it accurately.
 const cancelledRunIds = globalForRunner.copilotCancelledRunIds ?? new Set<string>();
 // Latest pidusage sample per in-flight run, for the "process info" panel / live polling endpoint.
@@ -253,6 +255,30 @@ export function extractFinalCopilotOutput(output: string): string | null {
 
 export const INCOMPLETE_SESSION_PROMPT = `Continue and complete the original task. The previous non-interactive process exited before completion was confirmed, and unfinished background sub-agents may have been cancelled. Inspect the work already produced, restart any unfinished analysis as needed, wait for every background sub-agent and tool to finish, then produce the final requested deliverables and a root-level final answer. Do not return a progress-only message.`;
 
+function windowsQuotedArgLength(arg: string): number {
+  if (!arg) return 2;
+  if (!/[ \t"]/.test(arg)) return arg.length;
+
+  // libuv doubles backslashes before an embedded quote or the closing quote.
+  let length = arg.length + 2;
+  let backslashes = 0;
+  for (const char of arg) {
+    if (char === "\\") {
+      backslashes++;
+    } else {
+      if (char === '"') length += backslashes + 1;
+      backslashes = 0;
+    }
+  }
+  return length + backslashes;
+}
+
+function exceedsWindowsCommandLine(executable: string, args: readonly string[]): boolean {
+  // CreateProcessW counts the quoted executable, argument separators and terminating NUL.
+  const length = args.reduce((total, arg) => total + 1 + windowsQuotedArgLength(arg), 1 + windowsQuotedArgLength(executable));
+  return length > 32_767;
+}
+
 function buildArgs(
   opts: StartCopilotRunOptions,
   model: string | null,
@@ -303,11 +329,7 @@ export function isUnsupportedContextTierError(output: string): boolean {
   return /(?:^Error:\s+|:\s+)?Context(?: tier)?(?: ".+")? is not supported (?:for model|when using the) ".+"\.?(?:\s|$)/im.test(output);
 }
 
-/**
- * Spawns `copilot -p <prompt>` in the target repo directory, streams output to a
- * per-run log file and to any live SSE subscribers, with an optional hard timeout.
- */
-export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
+interface CopilotRunResult {
   exitCode: number | null;
   timedOut: boolean;
   cancelled: boolean;
@@ -322,7 +344,13 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
   incompleteReason: string | null;
   continuationCount: number;
   usage: CopilotTokenUsage | null;
-}> {
+}
+
+/**
+ * Spawns Copilot in the target repo directory and streams output to a per-run
+ * log file and live SSE subscribers, with an optional hard timeout.
+ */
+export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<CopilotRunResult> {
   await mkdir(RUN_LOG_DIR, { recursive: true });
   await ensureWindowsCredentialManagerHeadroom();
   const logPath = getRunLogPath(opts.runId);
@@ -366,8 +394,9 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
   let effortRetryCount = 0;
   let contextTierDropped = false;
   const maxIncompleteContinuations = opts.maxIncompleteContinuations ?? 0;
+  let promptFilePath: string | undefined;
 
-  return new Promise((resolve) => {
+  return new Promise<CopilotRunResult>((resolve, reject) => {
     const startAttempt = (
       model: string | null,
       continuationCount = 0,
@@ -389,11 +418,15 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         workingDirectory: opts.repoPath,
         disabledServers: extractDisabledMcpServersFromArgs(baseArgs),
       });
-      const args = [...baseArgs, ...bridgeArgs];
-      const testExecutableArgs = process.env.NODE_ENV === "test" ? opts.executableArgs : undefined;
-      const processArgs = [...(testExecutableArgs ?? []), ...args];
-      const commandArgs = baseArgs.map((arg, index) => (index > 0 && baseArgs[index - 1] === "-p" ? "<prompt>" : arg));
-      const command = `copilot ${commandArgs.join(" ")}`;
+      const executableArgs = process.env.NODE_ENV === "test" ? opts.executableArgs ?? [] : [];
+      const processArgs = [...executableArgs, ...baseArgs, ...bridgeArgs];
+      const exceedsLimit = process.platform === "win32" && exceedsWindowsCommandLine(executable, processArgs);
+      const usePromptFile = exceedsLimit && !automaticContinuation;
+      // Copilot ignores redirected stdin when -p is also present.
+      if (usePromptFile) processArgs.splice(executableArgs.length, 2);
+      const command = usePromptFile
+        ? `copilot ${baseArgs.slice(2).join(" ")} < prompt.txt`
+        : `copilot -p <prompt> ${baseArgs.slice(2).join(" ")}`;
       let timedOut = false;
       let settled = false;
       let recentOutput = "";
@@ -411,16 +444,47 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
       let reapedExitCode: number | null = null;
       const completionTracker = new CopilotCompletionTracker();
 
-      const child: ChildProcessWithoutNullStreams = spawn(
-        /* turbopackIgnore: true */ executable,
-        processArgs,
-        {
-        cwd: opts.repoPath,
-        env: workspaceInstructionEnvironment(cliEnvironment, opts.pairedWorkspace),
-        windowsHide: true,
-        detached: process.platform !== "win32",
+      let child: ChildProcess;
+      let promptFd: number | undefined;
+      try {
+        if (exceedsLimit && exceedsWindowsCommandLine(executable, processArgs)) {
+          throw new Error("Copilot CLI could not start: the Windows command line is too long even without the Prompt. Shorten attachment paths or execution options.");
         }
-      );
+        if (usePromptFile) {
+          try {
+            if (!promptFilePath) {
+              const directory = mkdtempSync(path.join(/* turbopackIgnore: true */ tmpdir(), "workboard-cli-prompt-"));
+              promptFilePath = path.join(directory, "prompt.txt");
+              writeFileSync(/* turbopackIgnore: true */ promptFilePath, opts.prompt, { encoding: "utf8", flag: "wx", mode: 0o600 });
+            }
+            promptFd = openSync(/* turbopackIgnore: true */ promptFilePath, "r");
+          } catch (error) {
+            console.error("[Work Board] Could not prepare the native CLI Prompt file.", error);
+            throw new Error("Could not prepare the long Prompt as a text file. Copilot CLI was not started.", { cause: error });
+          }
+        }
+        child = spawn(
+          /* turbopackIgnore: true */ executable,
+          processArgs,
+          {
+            cwd: opts.repoPath,
+            env: workspaceInstructionEnvironment(cliEnvironment, opts.pairedWorkspace),
+            windowsHide: true,
+            detached: process.platform !== "win32",
+            stdio: [promptFd ?? "pipe", "pipe", "pipe"],
+          }
+        );
+      } catch (error) {
+        releaseRunEmitter(opts.runId);
+        cancelledRunIds.delete(opts.runId);
+        reject(error);
+        return;
+      } finally {
+        if (promptFd !== undefined) {
+          try { closeSync(promptFd); }
+          catch (error) { console.warn("[Work Board] Could not close the native CLI Prompt file handle.", error); }
+        }
+      }
       runProcesses.set(opts.runId, child);
       opts.onSpawn?.({ pid: child.pid ?? null, command, model });
 
@@ -456,9 +520,9 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
               });
             }, remainingTimeoutMs);
 
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdin.end();
+      child.stdout?.setEncoding("utf8");
+      child.stderr?.setEncoding("utf8");
+      child.stdin?.end();
       let stdoutCarry = "";
       let stderrCarry = "";
       const stdoutRedactor = createLineStreamRedactor();
@@ -518,8 +582,8 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
         }
       };
 
-      child.stdout.on("data", (text: string) => handleChunk(text, "stdout", opts.stdoutLogPath, true));
-      child.stderr.on("data", (text: string) => handleChunk(text, "stderr", opts.stderrLogPath));
+      child.stdout?.on("data", (text: string) => handleChunk(text, "stdout", opts.stdoutLogPath, true));
+      child.stderr?.on("data", (text: string) => handleChunk(text, "stderr", opts.stderrLogPath));
 
       if (child.pid) {
         const pid = child.pid;
@@ -922,6 +986,14 @@ export async function startCopilotRun(opts: StartCopilotRunOptions): Promise<{
       false,
       sessionBaseline?.eventCount ?? 0
     );
+  }).finally(async () => {
+    if (!promptFilePath) return;
+    try {
+      await rm(/* turbopackIgnore: true */ promptFilePath, { force: true });
+      await rmdir(path.dirname(promptFilePath));
+    } catch (error) {
+      console.warn("[Work Board] Could not remove the temporary native CLI Prompt file.", error);
+    }
   });
 }
 

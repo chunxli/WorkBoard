@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,7 +32,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(tmpdir(), "workboard-native-runner-"));
   script = path.join(root, "fake-cli.mjs");
   await writeFile(script, `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 const [scenario, record, ...args] = process.argv.slice(2);
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n');
@@ -54,7 +54,7 @@ if (scenario === 'hang') {
   emit({ type: 'session.shutdown', timestamp: new Date().toISOString(), data: {} });
   setInterval(() => {}, 1000);
 } else {
-  save({});
+  save(args.includes('-p') ? {} : { stdinPrompt: readFileSync(0, 'utf8') });
   if (scenario === 'stdin') {
     process.stdin.resume();
     process.stdin.on('end', () => emit({ type: 'assistant.message', data: { content: 'Synthetic stdin closed' } }));
@@ -103,7 +103,7 @@ function options(scenario = "success") {
     executable: process.execPath, executableArgs: [script, scenario, path.join(root, `${runId}.jsonl`)],
   };
 }
-async function records(runId: string): Promise<{ args: string[]; cwd: string; sdkEntra: string | null; entraOneAuth: string | null; instructions: string | null; childPid?: number }[]> {
+async function records(runId: string): Promise<{ args: string[]; cwd: string; sdkEntra: string | null; entraOneAuth: string | null; instructions: string | null; childPid?: number; stdinPrompt?: string }[]> {
   return (await readFile(path.join(root, `${runId}.jsonl`), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
 }
 
@@ -148,6 +148,59 @@ describe("native CLI process execution without SDK", () => {
     expect(record.args).not.toContain("--session-id");
     expect(record.args).toContain("New follow-up");
     expect(record.args).toContain("--allow-all");
+  });
+
+  it.skipIf(process.platform !== "win32")("sends a long Follow Up verbatim from a text file on each model attempt", async () => {
+    vi.stubEnv("TEMP", root);
+    const input = options("fallback");
+    const attachment = path.join(root, "reference.txt");
+    await writeFile(attachment, "Synthetic attachment");
+    const prompt = "Synthetic \u4e2d\u6587 \u{1f4dd} with \"quotes\" and a \\path\r\n".repeat(1500);
+    const result = await startCopilotRun({
+      ...input, prompt, resumeSession: true, model: "unavailable", fallbackModel: "available", attachmentPaths: [attachment],
+    });
+    expect(result).toMatchObject({ exitCode: 0, incomplete: false, model: "available" });
+    const attempts = await records(input.runId);
+    expect(attempts).toHaveLength(2);
+    for (const attempt of attempts) {
+      expect(attempt.stdinPrompt === prompt).toBe(true);
+      expect(attempt.args).not.toContain("-p");
+      expect(attempt.args).toContain(`--resume=${input.sessionId}`);
+      expect(attempt.args).toContain(attachment);
+    }
+    expect(result.command).not.toContain("Synthetic");
+    expect((await readdir(root)).some((entry) => entry.startsWith("workboard-cli-prompt-"))).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "win32")("keeps a fitting Windows command inline, including when quoting pushes the next prompt over the limit", async () => {
+    vi.stubEnv("COPILOT_HOME", root);
+    vi.stubEnv("SUPPORTIQ_MCP_URL", undefined);
+    const baseline = options();
+    expect(await startCopilotRun({ ...baseline, prompt: "x" })).toMatchObject({ exitCode: 0 });
+    const [record] = await records(baseline.runId);
+    const tokens = [process.execPath, ...baseline.executableArgs, ...record.args];
+    const simpleCommandLength = tokens.reduce((length, arg) => length + arg.length + (/[ \t]/.test(arg) ? 2 : 0), tokens.length);
+    const fitting = "x".repeat(32_767 - simpleCommandLength + 1);
+    const inline = options();
+    expect(await startCopilotRun({ ...inline, prompt: fitting })).toMatchObject({ exitCode: 0 });
+    const [inlineLaunch] = await records(inline.runId);
+    expect(inlineLaunch.args[inlineLaunch.args.indexOf("-p") + 1]?.length).toBe(fitting.length);
+
+    const quoted = `${fitting.slice(0, -2)}\\"`;
+    const redirected = options();
+    expect(await startCopilotRun({ ...redirected, prompt: quoted })).toMatchObject({ exitCode: 0 });
+    const [redirectedLaunch] = await records(redirected.runId);
+    expect(redirectedLaunch.args).not.toContain("-p");
+    expect(redirectedLaunch.stdinPrompt === quoted).toBe(true);
+  });
+
+  it.skipIf(process.platform !== "win32")("reports an explicit prelaunch failure if arguments other than the Prompt still exceed the Windows limit", async () => {
+    const input = options();
+    const onSpawn = vi.fn();
+    await expect(startCopilotRun({ ...input, attachmentPaths: ["x".repeat(33_000)], onSpawn }))
+      .rejects.toThrow("Windows command line is too long even without the Prompt");
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(isNativeCopilotRunActive(input.runId)).toBe(false);
   });
 
   it("closes unused stdin rather than leaving a non-interactive process waiting for input", async () => {
