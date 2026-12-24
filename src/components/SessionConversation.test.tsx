@@ -15,6 +15,7 @@ import { normalizeConversationEvent, type ConversationEvent } from "@/lib/sessio
 import { conversationTimeline, conversationToolActivityAt, withPendingFollowUp } from "@/lib/conversation-activity";
 import * as authentication from "./CaseIqAuthenticationPanel";
 import * as toolPermissionsModule from "./CaseIqToolPermissionsPanel";
+import * as pairedSessions from "./PairedSessionPanels";
 import { CaseIqStartupFeedback } from "./CaseIqStartupStatus";
 import { computeSavedPromptsFloatingStyle, SavedPromptsPanel } from "./ComposerSavedPrompts";
 
@@ -74,6 +75,22 @@ describe("session conversation toolbar", () => {
     expect(markup).toContain("Send to CaseIQ");
     expect(markup.match(/data-state="checking"/g)).toHaveLength(1);
     expect(markup).toContain('aria-label="Copilot CLI conversation"');
+  });
+
+  it("uses the Work's remembered Session as the Follow Up target unless a link explicitly selects a different view", () => {
+    const preference = vi.spyOn(pairedSessions, "useRememberedPairedSessionView")
+      .mockReturnValue({ rememberedView: "CASEIQ", restored: true, rememberView: vi.fn() });
+    try {
+      const restored = pairedMarkup();
+      expect(preference).toHaveBeenCalledWith("paired-work");
+      expect(restored).toContain('data-paired-view="CASEIQ"');
+      expect(restored).toContain("Send to CaseIQ");
+
+      navigation.query = "sessionView=both";
+      const explicit = pairedMarkup();
+      expect(explicit).toContain('data-paired-view="both"');
+      expect(explicit).toContain("Send to both Sessions");
+    } finally { preference.mockRestore(); }
   });
 
   it("places the paired Session focus tabs in the top Work toolbar and omits the redundant navigation row", () => {

@@ -53,6 +53,32 @@ export function readPairedSessionView(
   return "both";
 }
 
+export function useRememberedPairedSessionView(workId: string | null) {
+  const key = workId ? `workboard:session-view:${workId}` : null;
+  const [stored, setStored] = useState<{ key: string; view: PairedSessionView | null } | null>(null);
+  const remembered = stored?.key === key ? stored : null;
+
+  useEffect(() => {
+    if (!key) return;
+    const timer = setTimeout(() => {
+      let view: string | null = null;
+      try { view = window.localStorage.getItem(key); }
+      catch (error) { console.warn("[Work Board] Could not restore the Session tab.", error); }
+      setStored((current) => current?.key === key ? current : { key, view });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [key]);
+
+  function rememberView(view: PairedSessionView) {
+    if (!key) return;
+    setStored({ key, view });
+    try { window.localStorage.setItem(key, view); }
+    catch (error) { console.warn("[Work Board] Could not remember the Session tab.", error); }
+  }
+
+  return { rememberedView: remembered?.view ?? null, restored: key === null || remembered !== null, rememberView };
+}
+
 function isLegacyPairDescriptors(slots: readonly SessionSlotDescriptor[]): boolean {
   return (
     slots.length === 2 &&
@@ -371,7 +397,7 @@ export function PairedSessionTabs({
   function handleSelect(next: PairedSessionView) {
     if (locked && next !== view) return;
     onSelect?.(next);
-    if (next !== view) setView(next);
+    if (!locked) setView(next);
   }
 
   const tablist = (

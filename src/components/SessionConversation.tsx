@@ -51,7 +51,7 @@ import { transformConversationImageSrc, transformConversationLinkHref } from "@/
 import AssistantReplyCopyActions from "@/components/AssistantReplyCopyActions";
 import type { ConversationPin } from "@/lib/conversation-pin-types";
 import PairedSessionPanels, {
-  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, PairedSessionTabs, pairedViewSlots, readPairedSessionView,
+  PairedFollowUpReceipt, PairedFollowUpTargets, PairedLaneToolbar, PairedSessionTabs, pairedViewSlots, readPairedSessionView, useRememberedPairedSessionView,
   type PairedLaneControl, type PairedResultFilesAction, type PairedSessionView,
   type PairedTerminalResumeAction, type SessionSlotDescriptor,
 } from "@/components/PairedSessionPanels";
@@ -584,13 +584,17 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
   const panelPrefix = useId();
   const hasWorkspace = Boolean(workHeader);
   const searchParams = useSearchParams();
-  const pairedView = sending || frozenDraft ? submittedView : readPairedSessionView(searchParams.get("sessionView"), pairedDescriptors);
+  const requestedPairedView = searchParams.get("sessionView");
+  const { rememberedView, restored, rememberView } = useRememberedPairedSessionView(paired ? workId : null);
+  const pairedView = sending || frozenDraft
+    ? submittedView
+    : readPairedSessionView(requestedPairedView ?? rememberedView, pairedDescriptors);
   const setPairedView = (view: PairedSessionView) => {
-    if (sending || frozenDraft || pairedView === view) return;
+    if (sending || frozenDraft) return;
     const url = new URL(window.location.href);
-    if (view === "both") url.searchParams.delete("sessionView");
-    else url.searchParams.set("sessionView", view.toLowerCase());
-    window.history.replaceState(null, "", url.href);
+    url.searchParams.set("sessionView", view.toLowerCase());
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url.href);
+    rememberView(view);
   };
   const selectedPanel = hasWorkspace ? searchParams.get("panel") ?? "conversation" : localPanel;
   const setSelectedPanel = useCallback((panel: string, targetSessionId?: string) => {
@@ -685,6 +689,7 @@ export default function SessionConversation({ workId, runId, runtimeEngine, defa
       : visibleSlots;
   const pairReady =
     paired &&
+    (restored || requestedPairedView !== null) &&
     targetSlots.length > 0 &&
     !paired.sendBlockedReason &&
     targetSlots.every((slot) => laneControls[slot.slotKey]?.parentRunId);
